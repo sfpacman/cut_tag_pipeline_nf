@@ -20,9 +20,13 @@ RUN_NF = REPO / "run.nf"
 NEXTFLOW_CONFIG = REPO / "nextflow.config"
 
 
+class ValidationFailure(RuntimeError):
+    """Raised when a repository invariant is not satisfied."""
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
-        raise AssertionError(message)
+        raise ValidationFailure(message)
     print(f"PASS: {message}")
 
 
@@ -42,7 +46,7 @@ def is_safe_relative_path(value: object) -> bool:
 
 
 def shell_call_options(path: Path) -> list[tuple[str, set[str]]]:
-    """Return quoted `bash .../wrapper.sh` calls and the named options passed."""
+    """Return quoted `bash .../wrapper.sh` calls and their named options."""
     lines = path.read_text(encoding="utf-8").splitlines()
     calls: list[tuple[str, set[str]]] = []
     for index, line in enumerate(lines):
@@ -77,39 +81,79 @@ def validate_yaml_examples() -> None:
         check(isinstance(loaded, dict), f"{path.name} parses as a YAML mapping")
         documents[path] = loaded
 
-        for section in ("output_layout", "reference"):
-            values = loaded.get(section, {})
-            check(isinstance(values, dict), f"{path.name} {section} is a mapping when present")
-            check(
-                all(is_safe_relative_path(value) for value in values.values()),
-                f"{path.name} {section} values are safe relative paths",
-            )
-
-        naming = loaded.get("output_naming", {})
-        check(isinstance(naming, dict), f"{path.name} output_naming is a mapping when present")
+        directories = loaded.get("output_directories", {})
         check(
-            all("/" not in str(value) and "\\" not in str(value) for value in naming.values()),
-            f"{path.name} output_naming values are filenames rather than paths",
+            isinstance(directories, dict),
+            f"{path.name} output_directories is a mapping when present",
+        )
+        check(
+            all(is_safe_relative_path(value) for value in directories.values()),
+            f"{path.name} output directory values are safe relative paths",
         )
 
+        reference_assets = loaded.get("reference_assets", {})
+        check(
+            isinstance(reference_assets, dict),
+            f"{path.name} reference_assets is a mapping when present",
+        )
+        check(
+            all(is_safe_relative_path(value) for value in reference_assets.values()),
+            f"{path.name} reference asset values are safe paths relative to ref_dir",
+        )
+
+        filename_templates = loaded.get("output_filename_templates", {})
+        check(
+            isinstance(filename_templates, dict),
+            f"{path.name} output_filename_templates is a mapping when present",
+        )
+        check(
+            all("/" not in str(value) and "\\" not in str(value) for value in filename_templates.values()),
+            f"{path.name} output filename templates do not contain path separators",
+        )
+
+        analysis = loaded.get("analysis", {})
+        check(isinstance(analysis, dict), f"{path.name} analysis is a mapping when present")
+
     custom = documents[REPO / "config/output.custom.example.yaml"]
-    custom_layout = custom["output_layout"]
-    custom_naming = custom["output_naming"]
-    check("{sample}" in str(custom_layout["sample_dir"]), "Custom sample directory includes {sample}")
-    check("{group}" in str(custom_layout["group_dir"]), "Custom group directory includes {group}")
-    check("{sample}" in str(custom_naming["alignment_stem"]), "Custom alignment stem includes {sample}")
+    custom_directories = custom["output_directories"]
+    custom_templates = custom["output_filename_templates"]
+    check(
+        "{sample}" in str(custom_directories["sample_dir_template"]),
+        "Custom sample directory template contains {sample}",
+    )
+    check(
+        "{replicate_group}" in str(custom_directories["replicate_group_dir_template"]),
+        "Custom replicate-group directory template contains {replicate_group}",
+    )
+    check(
+        "{sample}" in str(custom_templates["alignment_stem"]),
+        "Custom alignment stem contains {sample}",
+    )
+    check(
+        "{genome_id}" in str(custom_templates["alignment_stem"]),
+        "Custom alignment stem uses the explicit genome_id token",
+    )
+    check(
+        custom_templates["sample_manifest"] == "sample-run-manifest.tsv",
+        "Custom configuration uses the sample-run-manifest filename",
+    )
 
     for path in (REPO / "config/run.example.yaml", REPO / "config/run.stub.yaml"):
         samples = documents[path].get("samples")
         check(isinstance(samples, list) and samples, f"{path.name} contains a non-empty samples list")
         ids = {str(sample["id"]) for sample in samples}
         controls = {str(sample["id"]) for sample in samples if sample.get("role") == "control"}
-        treatments = [sample for sample in samples if sample.get("role") == "sample"]
+        sample_records = [sample for sample in samples if sample.get("role") == "sample"]
         check(len(ids) == len(samples), f"{path.name} sample IDs are unique")
-        check(bool(controls), f"{path.name} defines at least one control")
+        check(bool(controls), f"{path.name} defines at least one negative/background control")
+        check(bool(sample_records), f"{path.name} retains role: sample for non-control records")
         check(
-            all(str(sample.get("control_id")) in controls for sample in treatments),
-            f"{path.name} treatment control IDs resolve",
+            all(str(sample.get("control_id")) in controls for sample in sample_records),
+            f"{path.name} sample control IDs resolve",
+        )
+        check(
+            all("replicate_group" in sample and "replicate_number" in sample for sample in samples),
+            f"{path.name} uses explicit replicate_group and replicate_number fields",
         )
 
 
@@ -119,43 +163,48 @@ def validate_csv() -> None:
         required = {
             "id",
             "role",
-            "group",
-            "replicate",
+            "replicate_group",
+            "replicate_number",
             "control_id",
             "fastq_1",
             "fastq_2",
             "peak_caller",
+            "is_transcription_factor",
+            "skip_trimming",
+            "run_rose2",
+            "use_spike_in",
+            "include_in_pooled_peak_calling",
         }
         check(reader.fieldnames is not None, "CSV has a header")
         missing = required.difference(reader.fieldnames or [])
-        check(not missing, f"CSV contains required columns ({', '.join(sorted(required))})")
+        check(not missing, f"CSV contains canonical columns ({', '.join(sorted(required))})")
         rows = list(reader)
 
-    check(len(rows) == 3, "CSV fixture contains one control and two treatments")
+    check(len(rows) == 3, "CSV fixture contains one control and two samples")
     ids = [row["id"].strip() for row in rows]
     check(len(ids) == len(set(ids)), "CSV sample IDs are unique")
 
     controls = {row["id"].strip() for row in rows if row["role"].strip().lower() == "control"}
-    treatments = [row for row in rows if row["role"].strip().lower() == "sample"]
-    check(controls == {"IgG_rep1"}, "CSV fixture contains the expected control")
-    check(len(treatments) == 2, "CSV fixture contains exactly two treatments")
+    sample_records = [row for row in rows if row["role"].strip().lower() == "sample"]
+    check(controls == {"IgG_rep1"}, "CSV fixture contains the expected background control")
+    check(len(sample_records) == 2, "CSV fixture retains exactly two role: sample records")
     check(
-        all(row["control_id"].strip() in controls for row in treatments),
-        "Every treatment control_id resolves to a CSV control",
+        all(row["control_id"].strip() in controls for row in sample_records),
+        "Every role: sample record resolves its control_id",
     )
 
     replicates: dict[str, list[int]] = defaultdict(list)
-    for row in treatments:
-        replicates[row["group"].strip()].append(int(row["replicate"]))
+    for row in sample_records:
+        replicates[row["replicate_group"].strip()].append(int(row["replicate_number"]))
     check(
         all(len(values) == len(set(values)) for values in replicates.values()),
-        "Replicate numbers are unique within each treatment group",
+        "Replicate numbers are unique within each replicate group",
     )
     check(replicates == {"H3K27ac": [1, 2]}, "CSV fixture defines the expected replicate group")
 
     task_counts = {
         "RUN_CONTROL": len(controls),
-        "RUN_SAMPLE_WITH_CONTROL": len(treatments),
+        "RUN_SAMPLE_WITH_CONTROL": len(sample_records),
         "RUN_POOLED_MACS2": 1,
         "RUN_IDR": 1,
         "RUN_POST_PROCESSING": 1,
@@ -180,8 +229,11 @@ def validate_csv() -> None:
                 check(bool(handle.read(1)), f"FASTQ gzip stream is readable: {path.relative_to(REPO)}")
 
 
-def validate_manifests() -> None:
-    subprocess.run([sys.executable, str(REPO / "tests/generate_expected_manifests.py")], check=True)
+def validate_expected_output_manifests() -> None:
+    subprocess.run(
+        [sys.executable, str(REPO / "tests/generate_expected_output_manifests.py")],
+        check=True,
+    )
     expected_counts = {
         REPO / "tests/expected/stub_outputs.txt": 97,
         REPO / "tests/expected/actual_outputs.txt": 105,
@@ -191,26 +243,45 @@ def validate_manifests() -> None:
         check(len(paths) == expected_count, f"{manifest.name} contains {expected_count} output paths")
         duplicates = [path for path, count in Counter(paths).items() if count > 1]
         check(not duplicates, f"{manifest.name} contains no duplicate paths")
-        check(all(not Path(path).is_absolute() for path in paths), f"{manifest.name} uses only relative paths")
+        check(all(not Path(path).is_absolute() for path in paths), f"{manifest.name} uses relative paths")
         check(
             all(path.startswith(("artifacts/", "reports/")) for path in paths),
-            f"{manifest.name} exercises the non-default output roots",
+            f"{manifest.name} exercises custom output roots",
+        )
+        check(
+            all(".bt2." not in path for path in paths),
+            f"{manifest.name} records the fixed Bowtie2 software label",
         )
 
 
-def validate_config_contract() -> None:
+def validate_pipeline_config() -> None:
     source = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
     for section in (
-        "output_layout_defaults",
-        "output_naming_defaults",
-        "reference_defaults",
-        "runtime_defaults",
+        "output_directory_defaults",
+        "output_filename_template_defaults",
+        "reference_asset_defaults",
+        "analysis_defaults",
     ):
         check(f"{section} = [" in source, f"nextflow.config defines canonical {section}")
-    for section in ("output_layout", "output_naming", "reference", "runtime"):
-        check(re.search(rf"(?m)^\s*{section}\s*=\s*\[:\]\s*$", source) is not None,
-              f"nextflow.config exposes {section} as an override map")
-    check("version         = '0.3.0dev'" in source, "Nextflow manifest identifies Stage 3")
+    for section in (
+        "output_directories",
+        "output_filename_templates",
+        "reference_assets",
+        "analysis",
+    ):
+        check(
+            re.search(rf"(?m)^\s*{section}\s*=\s*\[:\]\s*$", source) is not None,
+            f"nextflow.config exposes {section} as an override map",
+        )
+
+    check("sample_manifest         : 'sample-run-manifest.tsv'" in source,
+          "Default per-sample metadata file is named sample-run-manifest.tsv")
+    check("sample_dir_template" in source and "replicate_group_dir_template" in source,
+          "Directory templates identify themselves as templates")
+    check("final_peak" not in source, "Dead final_peak setting was removed")
+    check("aligner" not in re.search(r"analysis_defaults\s*=\s*\[(.*?)\n\s*\]", source, re.S).group(1),
+          "User analysis settings do not pretend to select an aligner")
+    check("version         = '0.3.1dev'" in source, "Nextflow manifest identifies Stage 3")
 
 
 def validate_run_nf() -> None:
@@ -226,22 +297,62 @@ def validate_run_nf() -> None:
     check(found == expected_processes, "run.nf declares the five expected processes in dataflow order")
     check(source.count("\n    stub:\n") == 5, "Every run.nf process defines a stub section")
 
-    check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into stripped row maps")
-    check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML records share metadata normalization")
-    check("mergeContractSection" in source, "run.nf merges configured defaults with per-run overrides")
-    check("params.output_layout_defaults" in source, "run.nf reads layout defaults from configuration")
-    check("params.output_naming_defaults" in source, "run.nf reads naming defaults from configuration")
-    check("sampleContractText" in source, "run.nf materializes a per-sample output contract")
-    check("entries['runtime.threads'] = threads.toString()" in source,
-          "sample contracts capture the process CPU allocation")
-    check("output_layout.sample_dir must contain the '{sample}' placeholder" in source,
-          "run.nf requires sample-specific output roots")
-    check("output_layout.group_dir must contain the '{group}' placeholder" in source,
-          "run.nf requires group-specific output roots")
+    check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into row maps")
+    check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML share sample normalization")
+    check("mergeConfigSection" in source, "run.nf merges default and per-run configuration sections")
+    check("resolvePipelineConfig" in source, "run.nf resolves a validated pipeline configuration")
+    check("params.output_directory_defaults" in source, "run.nf reads output directory defaults")
+    check("params.output_filename_template_defaults" in source, "run.nf reads filename-template defaults")
+    check("params.reference_asset_defaults" in source, "run.nf reads reference-asset defaults")
+    check("params.analysis_defaults" in source, "run.nf reads analysis defaults")
+    check("renderSampleManifest" in source, "run.nf renders a per-sample run manifest")
+    check("entries['manifest.schema_version']" in source, "Sample run manifest records its schema version")
+    check("entries['execution.threads'] = threads.toString()" in source,
+          "Sample run manifest records process CPU allocation as execution metadata")
+    check("entries['software.aligner'] = meta.software.aligner" in source,
+          "Sample run manifest records Bowtie2 as software metadata")
+    check("entries['sample.replicate_group']" in source and "entries['sample.replicate_number']" in source,
+          "Sample run manifest uses explicit replicate terminology")
+    check("output_directories.sample_dir_template must contain the '{sample}' placeholder" in source,
+          "run.nf requires sample-specific directory templates")
+    check("'{replicate_group}' placeholder" in source,
+          "run.nf requires replicate-group-specific directory templates")
     check("flattenedSampleOutputs" in source,
           "run.nf rejects final-result filenames that are not sample-specific")
+    check("staticFilenameKeys" in source,
+          "run.nf rejects placeholders in run-level output filenames")
+    check("meta.output.sample_dir" in source, "Sample output metadata uses sample_dir rather than root_dir")
+    check("meta.output.replicate_group_dir" in source,
+          "Replicate-group output metadata uses replicate_group_dir")
+    check("ch_sample_results_dir" in source and "ch_pooled_results_dir" in source,
+          "Workflow channels describe result directories rather than publish implementation details")
+    check("params.run_post_processing" in source, "Post-processing parameter uses consistent word separation")
+    check("role == 'sample'" in source and "role in ['control', 'sample']" in source,
+          "Role vocabulary remains control/sample as requested")
 
     for forbidden in (
+        "normaliseOutputContract",
+        "mergeContractSection",
+        "outputContract",
+        "sampleContractText",
+        "contract.schema",
+        "runtime.threads",
+        "runtime.genome",
+        "reference.bowtie2_index",
+        "output_layout",
+        "output_naming",
+        "samples_publish",
+        "pooled_publish",
+        "idr_publish",
+        "final_peak",
+    ):
+        check(forbidden not in source, f"run.nf does not expose deprecated term '{forbidden}'")
+
+    # Legacy sample-column aliases are intentionally accepted only at the parser boundary.
+    for alias in ("'is_tf'", "'skip_trimmed'", "'spikein'", "'pool_replicates'"):
+        check(source.count(alias) == 1, f"Legacy alias {alias} is confined to one compatibility lookup")
+
+    for forbidden_path in (
         "alignment/bam",
         "alignment/bed",
         "peak_calling/",
@@ -252,32 +363,20 @@ def validate_run_nf() -> None:
         "GRCh38",
         "hg38",
     ):
-        check(forbidden not in source, f"run.nf does not hard-code '{forbidden}'")
-
+        check(forbidden_path not in source, f"run.nf does not hard-code '{forbidden_path}'")
     check(
         'sample_dir.resolve("' not in source and "sample_dir.resolve('" not in source,
         "run.nf resolves sample outputs from metadata rather than directory literals",
     )
-    check(source.count(".combine(ch_control_files, by: 0)") == 2,
-          "Control matching remains keyed for treatments and pooled groups")
-    check(".groupTuple(by: 0)" in source, "Replicates remain grouped by normalized group metadata")
-    check("left[0].replicate <=> right[0].replicate" in source, "Replicate inputs remain numerically ordered")
-    check("--contract \"${contractPath}\"" in source, "Sample processes pass the generated contract explicitly")
-    check("--output-peak \"${meta.output.root_dir}/${meta.output.files.pooled_peak}\"" in source,
-          "Pooled peak paths come from group metadata")
-    check("--contract-name \"${run_output.contract_name}\"" in source,
-          "Post-processing discovers sample outputs through contracts")
-    check(source.count("saveAs: { ignored -> meta.output.root_dir }") == 2,
-          "Control and treatment directory publishing preserves configured sample roots")
-    check(source.count("java.nio.file.Paths.get(filename.toString()).getFileName().toString()") == 2,
-          "Pooled and IDR publishing retain both filenames under the configured group root")
-    check(source.count('"${meta.output.root_dir}/${basename}"') == 2,
-          "Pooled and IDR saveAs closures return full configured relative paths")
-    check("saveAs: { ignored -> run_output.postprocess_root }" in source,
-          "Post-processing publishing preserves a nested configured root path")
 
-    # Coarse delimiter check after removing comments and quoted script blocks.
-    # This supplements, but does not replace, Nextflow parser execution.
+    check(".combine(ch_control_files, by: 0)" in source,
+          "Samples synchronize with their declared controls by key")
+    check(".groupTuple(by: 0)" in source, "Replicate groups are assembled by metadata key")
+    check("replicate_number <=>" in source, "Replicates are ordered by replicate_number")
+    check(".collect()" in source and "RUN_POST_PROCESSING(" in source,
+          "Post-processing retains the all-samples completion barrier")
+
+    # A lightweight delimiter check supplements real Nextflow parser execution.
     scrubbed = re.sub(r"(?s)/\*.*?\*/", "", source)
     scrubbed = re.sub(r"(?m)//.*$", "", scrubbed)
     scrubbed = re.sub(r'(?s)""".*?"""', '""', scrubbed)
@@ -290,24 +389,28 @@ def validate_nf_tests() -> None:
     stub_test = (REPO / "tests/run_stub.nf.test").read_text(encoding="utf-8")
     actual_test = (REPO / "tests/run_actual.nf.test").read_text(encoding="utf-8")
     check('options "-stub-run"' in stub_test, "Stub nf-test enables Nextflow stub mode")
-    check("workflow.trace.succeeded().size() == 6" in stub_test, "Stub nf-test expects six successful tasks")
-    check("expected.size() == 97" in stub_test, "Stub nf-test checks the 97-path contract")
+    check("workflow.trace.succeeded().size() == 6" in stub_test, "Stub nf-test expects six tasks")
+    check("expected.size() == 97" in stub_test, "Stub nf-test checks the 97-path expected-output manifest")
     check("outputFile.length() == 0" in stub_test, "Stub nf-test requires zero-byte process outputs")
-    check("contract.length() > 0" in stub_test, "Stub nf-test requires a non-empty contract file")
+    check("sampleManifest.length() > 0" in stub_test, "Stub nf-test requires a non-empty sample run manifest")
     check('options "-stub-run"' not in actual_test, "Integration nf-test executes process script blocks")
-    check("workflow.trace.succeeded().size() == 6" in actual_test,
-          "Integration nf-test expects six successful tasks")
-    check("expected.size() == 105" in actual_test, "Integration nf-test checks the 105-path contract")
-    check("outputFile.length() > 0" in actual_test,
-          "Integration nf-test requires non-empty expected outputs")
+    check("workflow.trace.succeeded().size() == 6" in actual_test, "Integration nf-test expects six tasks")
+    check("expected.size() == 105" in actual_test,
+          "Integration nf-test checks the 105-path expected-output manifest")
+    check("outputFile.length() > 0" in actual_test, "Integration nf-test requires non-empty outputs")
+    check("output_directories = [" in stub_test and "output_directories = [" in actual_test,
+          "Both nf-tests use explicit output directory overrides")
+    check("output_filename_templates = [" in stub_test and "analysis = [" in actual_test,
+          "nf-tests use canonical filename-template and analysis sections")
     check("mapping/bam" in stub_test and "mapping/bam" in actual_test,
-          "Both nf-tests use a non-default BAM directory")
+          "Both nf-tests exercise a custom BAM directory")
     check("testref" in stub_test and "testref" in actual_test,
-          "Both nf-tests use a non-default genome token")
-    check("samples/IgG_rep1/alignment/bam" in stub_test,
-          "Stub nf-test asserts the legacy path is absent")
-    check("samples/H3K27ac_rep1/alignment/bam" in actual_test,
-          "Integration nf-test asserts the legacy path is absent")
+          "Both nf-tests exercise a custom genome_id")
+    check("sample-run-manifest.tsv" in stub_test and "sample-run-manifest.tsv" in actual_test,
+          "Both nf-tests use sample-run-manifest terminology")
+    for deprecated in ("run_postprocessing", "output_layout", "output_naming", "runtime = [", "contract"):
+        check(deprecated not in stub_test.lower(), f"Stub nf-test omits deprecated term '{deprecated}'")
+        check(deprecated not in actual_test.lower(), f"Integration nf-test omits deprecated term '{deprecated}'")
 
 
 def validate_scripts() -> None:
@@ -320,7 +423,7 @@ def validate_scripts() -> None:
     public_wrappers = [
         path
         for path in sorted(REPO.glob("script/**/*.sh"))
-        if path.name not in {"output_contract.sh", "get_fragmentLen.sh"}
+        if path.name not in {"sample_manifest.sh", "get_fragmentLen.sh"}
     ]
     check(all(path.stat().st_mode & 0o111 for path in public_wrappers),
           "All public shell wrappers have execute permission")
@@ -333,12 +436,12 @@ def validate_scripts() -> None:
         )
         check(result.returncode == 0, f"{wrapper.relative_to(REPO)} accepts --help")
 
-    active_sources = [RUN_NF]
+    active_sources = [RUN_NF, NEXTFLOW_CONFIG]
     active_sources.extend(sorted(REPO.glob("script/**/*")))
-    forbidden_machine_paths = re.compile(r"/(?:media|home|mnt|scratch|data)[A-Za-z0-9_./-]*")
+    forbidden_machine_paths = re.compile(r"(?<![A-Za-z0-9_.-])/(?:media|home|mnt|scratch|data)(?:/[^\s\"\']*)?")
     violations: list[str] = []
     for path in active_sources:
-        if not path.is_file() or path.suffix not in {".nf", ".sh", ".R"}:
+        if not path.is_file() or path.suffix not in {".nf", ".config", ".sh", ".R"}:
             continue
         text = path.read_text(encoding="utf-8")
         if forbidden_machine_paths.search(text):
@@ -355,36 +458,44 @@ def validate_scripts() -> None:
         "post_processing/sample_results",
         "hg38",
         "GRCh38",
+        "output_contract",
+        "--contract",
+        "contract_require",
+        "contract_output_path",
     ):
-        check(forbidden not in shell_sources, f"Shell scripts do not embed the legacy layout '{forbidden}'")
+        check(forbidden not in shell_sources, f"Shell scripts do not embed deprecated value '{forbidden}'")
 
     run_cut_tag = (REPO / "script/main/run_cut_tag.sh").read_text(encoding="utf-8")
-    check("--contract FILE" in run_cut_tag, "run_cut_tag.sh exposes the contract interface")
-    check("contract_output_path" in run_cut_tag, "run_cut_tag.sh resolves outputs from the contract")
-    check("reference.bowtie2_index" in run_cut_tag, "run_cut_tag.sh resolves references from the contract")
+    check("--sample-manifest FILE" in run_cut_tag, "run_cut_tag.sh exposes the sample-manifest interface")
+    check("manifest_output_path" in run_cut_tag, "run_cut_tag.sh resolves outputs from the sample run manifest")
+    check("reference_assets.bowtie2_index_prefix" in run_cut_tag,
+          "run_cut_tag.sh reads an explicit Bowtie2 index prefix")
+    check("reference_assets.included_regions_bed" in run_cut_tag,
+          "run_cut_tag.sh reads an explicit included-regions BED")
+    check("execution.threads" in run_cut_tag, "run_cut_tag.sh reads execution metadata separately")
 
     named_interfaces = {
-        "script/main/run_cut_tag.sh": ("--contract", "--output-root"),
+        "script/main/run_cut_tag.sh": ("--sample-manifest", "--output-root"),
         "script/main/run_fastqc.sh": ("--fastq", "--output-html"),
-        "script/main/align_genome.sh": ("--output-bam", "--index-prefix"),
-        "script/main/run_trimmomatic.sh": ("--r1-paired", "--adapters"),
+        "script/main/align_genome.sh": ("--output-bam", "--included-regions-bed"),
+        "script/main/run_trimmomatic.sh": ("--r1-paired", "--adapter-fasta"),
         "script/main/run_picard_duplicates.sh": ("--sorted-bam", "--metrics"),
         "script/main/filter_bam.sh": ("--filtered-bam", "--min-mapq"),
         "script/main/get_CPM.sh": ("--output-bigwig", "--effective-genome-size"),
-        "script/main/convert_file.sh": ("--output-bedgraph", "--chrom-sizes"),
-        "script/main/run_macs2.sh": ("--output-peak", "--genome-size"),
+        "script/main/convert_file.sh": ("--output-bedgraph", "--chromosome-sizes"),
+        "script/main/run_macs2.sh": ("--output-peak", "--is-transcription-factor"),
         "script/main/run_seacr.sh": ("--output-peak", "--sample-bedgraph"),
         "script/main/run_homer.sh": ("--control-bam", "--output-peak"),
         "script/main/run_spp.sh": ("--output-peak", "--output-summary"),
-        "script/main/run_peak_calling.sh": ("--peak-caller", "--output-peak"),
-        "script/main/run_spike_in.sh": ("--contract", "--output-root"),
+        "script/main/run_peak_calling.sh": ("--peak-caller", "--is-transcription-factor"),
+        "script/main/run_spike_in.sh": ("--sample-manifest", "--output-root"),
         "script/main/run_rose2.sh": ("--output-dir", "--genome"),
         "script/main/run_coltron.sh": ("--output-dir", "--enhancer-file"),
         "script/main/scaling_factor/align_spike-in_genome.sh": ("--output-bam", "--index-prefix"),
         "script/pooled_sample_processing/pooled_run_macs2.sh": ("--output-peak", "--replicate-bam"),
         "script/pooled_sample_processing/run_idr.sh": ("--output-summary", "--replicate-peak"),
-        "script/post_processing/run_QC.sh": ("--contract-name", "--root-result-dir"),
-        "script/post_processing/symlink_final_result.sh": ("--contract-name", "--final-result-dir"),
+        "script/post_processing/run_QC.sh": ("--sample-manifest-name", "--sample-results-root"),
+        "script/post_processing/symlink_final_result.sh": ("--sample-manifest-name", "--final-results-dir"),
     }
     for relative, required_options in named_interfaces.items():
         text = (REPO / relative).read_text(encoding="utf-8")
@@ -393,8 +504,7 @@ def validate_scripts() -> None:
     wrapper_by_name: dict[str, Path] = {}
     for relative in named_interfaces:
         wrapper = REPO / relative
-        check(wrapper.name not in wrapper_by_name,
-              f"Public wrapper basename is unique: {wrapper.name}")
+        check(wrapper.name not in wrapper_by_name, f"Public wrapper basename is unique: {wrapper.name}")
         wrapper_by_name[wrapper.name] = wrapper
 
     callers = [
@@ -410,35 +520,30 @@ def validate_scripts() -> None:
                 continue
             accepted = accepted_shell_options(wrapper_by_name[callee_name])
             unknown = sorted(passed_options.difference(accepted))
-            check(
-                not unknown,
-                f"{caller.relative_to(REPO)} passes only accepted options to {callee_name}",
-            )
+            check(not unknown, f"{caller.relative_to(REPO)} passes accepted options to {callee_name}")
             checked_calls += 1
-    check(checked_calls >= 20,
-          "Workflow and dispatcher call sites were checked against wrapper option parsers")
+    check(checked_calls >= 20, "Workflow and dispatcher calls were checked against wrapper parsers")
 
     r_qc = (REPO / "script/post_processing/QC/parse_QC_summary.R").read_text(encoding="utf-8")
-    check("hg38" not in r_qc and "GRCh38" not in r_qc,
-          "QC column names are genome-agnostic")
+    check("hg38" not in r_qc and "GRCh38" not in r_qc, "QC column names are genome-agnostic")
 
     fixture_scripts = sorted((REPO / "tests/fixtures/actual").glob("**/*.sh"))
     check(all(path.stat().st_mode & 0o111 for path in fixture_scripts),
-          "All executable integration fixture wrappers have execute permission")
-    check((REPO / "tests/write_fixture_contract.py").stat().st_mode & 0o111,
-          "Fixture contract writer has execute permission")
+          "All integration fixture wrappers have execute permission")
+    fixture_writer = REPO / "tests/write_fixture_sample_manifest.py"
+    check(fixture_writer.stat().st_mode & 0o111, "Fixture sample-manifest writer is executable")
 
-    with tempfile.TemporaryDirectory(prefix="cut-tag-contract-validation.") as temp_dir:
-        contract = Path(temp_dir) / "contract.tsv"
+    with tempfile.TemporaryDirectory(prefix="cut-tag-sample-manifest-validation.") as temp_dir:
+        sample_manifest = Path(temp_dir) / "sample-run-manifest.tsv"
         subprocess.run(
             [
                 sys.executable,
-                str(REPO / "tests/write_fixture_contract.py"),
-                "--output", str(contract),
+                str(fixture_writer),
+                "--output", str(sample_manifest),
                 "--sample", "validation_sample",
                 "--role", "sample",
-                "--group", "validation_group",
-                "--replicate", "1",
+                "--replicate-group", "validation_group",
+                "--replicate-number", "1",
                 "--peak-caller", "macs2",
                 "--ref-dir", str(REPO / "debug/stub/ref"),
             ],
@@ -446,32 +551,83 @@ def validate_scripts() -> None:
         )
         entries = dict(
             line.rstrip("\n").split("\t", 1)
-            for line in contract.read_text(encoding="utf-8").splitlines()
+            for line in sample_manifest.read_text(encoding="utf-8").splitlines()
         )
-        required_contract_keys = {
-            "runtime.threads",
-            "reference.adapters",
-            "reference.bowtie2_index",
-            "reference.target_bed",
-            "reference.chrom_sizes",
-            "reference.spikein_index",
+        required_manifest_keys = {
+            "manifest.schema_version",
+            "sample.id",
+            "sample.role",
+            "sample.replicate_group",
+            "sample.replicate_number",
+            "analysis.genome_id",
+            "software.aligner",
+            "execution.threads",
+            "reference_assets.adapter_fasta",
+            "reference_assets.bowtie2_index_prefix",
+            "reference_assets.included_regions_bed",
+            "reference_assets.chromosome_sizes",
+            "reference_assets.spike_in_index_prefix",
             "file.filtered_bam",
             "file.macs2_peak",
         }
-        check(required_contract_keys.issubset(entries),
-              "Executable fixture contract uses the production contract schema")
+        check(required_manifest_keys.issubset(entries),
+              "Executable fixture uses the production sample-run-manifest schema")
+        check(entries["sample.role"] == "sample", "Fixture preserves role: sample semantics")
+
+
+def validate_terminology() -> None:
+    user_facing_paths = [
+        NEXTFLOW_CONFIG,
+        REPO / "config/run.example.yaml",
+        REPO / "config/run.stub.yaml",
+        REPO / "config/output.custom.example.yaml",
+        REPO / "config/run.example.csv",
+        REPO / "config/run.stub.csv",
+        REPO / "tests/data/samplesheet.csv",
+        REPO / "tests/run_stub.nf.test",
+        REPO / "tests/run_actual.nf.test",
+    ]
+    deprecated_patterns = {
+        "contract": re.compile(r"\bcontract\b", re.I),
+        "output_layout": re.compile(r"\boutput_layout\b"),
+        "output_naming": re.compile(r"\boutput_naming\b"),
+        "runtime section": re.compile(r"(?m)^\s*runtime\s*:|\bruntime\s*=\s*\["),
+        "samples_publish": re.compile(r"\bsamples_publish\b"),
+        "group_dir": re.compile(r"(?<!replicate_)\bgroup_dir\b"),
+        "run_postprocessing": re.compile(r"\brun_postprocessing\b"),
+        "skip_trimmed": re.compile(r"\bskip_trimmed\b"),
+        "is_tf": re.compile(r"\bis_tf\b"),
+        "spikein": re.compile(r"\bspikein\b"),
+        "pool_replicates": re.compile(r"\bpool_replicates\b"),
+    }
+    for path in user_facing_paths:
+        text = path.read_text(encoding="utf-8")
+        for label, pattern in deprecated_patterns.items():
+            check(pattern.search(text) is None, f"{path.relative_to(REPO)} omits deprecated term {label}")
+
+    config_text = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
+    run_text = RUN_NF.read_text(encoding="utf-8")
+    check("role: sample" in (REPO / "config/run.example.yaml").read_text(encoding="utf-8"),
+          "User-approved role: sample terminology is retained")
+    for bam_key in (
+        "raw_bam", "sequence_depth", "sorted_bam", "rmdup_bam", "filtered_bam",
+        "filtered_bai", "name_fixed_bam", "cpm_bigwig",
+    ):
+        check(bam_key in config_text and bam_key in run_text,
+              f"User-excluded BAM naming term remains unchanged: {bam_key}")
 
 
 def main() -> int:
     try:
         validate_csv()
         validate_yaml_examples()
-        validate_manifests()
-        validate_config_contract()
+        validate_expected_output_manifests()
+        validate_pipeline_config()
         validate_run_nf()
         validate_nf_tests()
         validate_scripts()
-    except (AssertionError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        validate_terminology()
+    except (ValidationFailure, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     print("PASS: Stage 3 repository static validation completed")

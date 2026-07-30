@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate files listed in a repository-relative output manifest."""
+"""Validate files listed in a repository-relative expected-output manifest."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("root", type=Path, help="Output directory used as the manifest root")
-    parser.add_argument("manifest", type=Path, help="Text file containing relative output paths")
+    parser.add_argument("root", type=Path, help="Output directory used as the expected-output root")
+    parser.add_argument("manifest", type=Path, help="Expected-output manifest containing relative paths")
     parser.add_argument(
         "mode",
         choices=("empty", "nonempty"),
@@ -27,9 +27,9 @@ def main() -> int:
         if line.strip() and not line.lstrip().startswith("#")
     ]
     if not paths:
-        raise SystemExit(f"Manifest contains no output paths: {args.manifest}")
+        raise SystemExit(f"Expected-output manifest contains no paths: {args.manifest}")
     if len(paths) != len(set(paths)):
-        raise SystemExit(f"Manifest contains duplicate paths: {args.manifest}")
+        raise SystemExit(f"Expected-output manifest contains duplicate paths: {args.manifest}")
 
     problems: list[str] = []
     for relative_path in paths:
@@ -44,7 +44,7 @@ def main() -> int:
             problems.append(f"expected non-empty file: {relative_path}")
 
     if problems:
-        raise SystemExit("Output contract failed:\n" + "\n".join(f"  - {p}" for p in problems))
+        raise SystemExit("Expected-output manifest validation failed:\n" + "\n".join(f"  - {p}" for p in problems))
 
     print(f"PASS: {len(paths)} {args.mode} outputs match {args.manifest}")
     return 0

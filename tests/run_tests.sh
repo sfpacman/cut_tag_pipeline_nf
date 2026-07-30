@@ -4,7 +4,7 @@ set -euo pipefail
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "${repo_dir}"
 
-python3 tests/generate_expected_manifests.py
+python3 tests/generate_expected_output_manifests.py
 python3 tests/validate_repository.py
 ./tests/smoke_actual_fixtures.sh
 
