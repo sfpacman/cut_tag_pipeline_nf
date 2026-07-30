@@ -1,0 +1,62 @@
+nextflow_pipeline {
+    name "CUT&Tag run.nf non-stub integration execution"
+    script "../run.nf"
+    tag "pipeline"
+    tag "integration"
+
+    test("CSV input executes script blocks and preserves control and replicate provenance") {
+        when {
+            params {
+                input                    = "${baseDir}/tests/data/samplesheet.csv"
+                samples                  = null
+                outdir                   = "$outputDir"
+                main_script_dir          = "${baseDir}/tests/fixtures/actual/script/main"
+                pooled_script_dir        = "${baseDir}/tests/fixtures/actual/script/pooled_sample_processing"
+                postprocess_script_dir   = "${baseDir}/tests/fixtures/actual/script/post_processing"
+                qc_script_dir            = "${baseDir}/tests/fixtures/actual/script/post_processing/QC"
+                ref_dir                  = "${baseDir}/debug/stub/ref"
+                run_pooled_peak_calling  = true
+                run_idr                  = true
+                run_postprocessing       = true
+            }
+        }
+
+        then {
+            assert workflow.success
+            assert workflow.trace.failed().size() == 0
+            assert workflow.trace.succeeded().size() == 6
+
+            def manifest = new File("${baseDir}/tests/expected/actual_outputs.txt")
+            assert manifest.isFile()
+            def expected = manifest.readLines()
+                .collect { it.trim() }
+                .findAll { it && !it.startsWith('#') }
+
+            assert expected.size() == 53
+            expected.each { relativePath ->
+                def outputFile = new File(params.outdir.toString(), relativePath)
+                assert outputFile.isFile(): "Missing integration output: ${relativePath}"
+                assert outputFile.length() > 0: "Integration output is empty: ${relativePath}"
+            }
+
+            def controlCheck = new File(params.outdir.toString(), 'samples/IgG_rep1/dependency_check.tsv').text
+            def replicate1Check = new File(params.outdir.toString(), 'samples/H3K27ac_rep1/dependency_check.tsv').text
+            def replicate2Check = new File(params.outdir.toString(), 'samples/H3K27ac_rep2/dependency_check.tsv').text
+            assert controlCheck.contains('IgG_rep1\tNONE')
+            assert replicate1Check.contains('H3K27ac_rep1\tIgG_rep1')
+            assert replicate2Check.contains('H3K27ac_rep2\tIgG_rep1')
+
+            def pooled = new File(params.outdir.toString(), 'pooled_peaks/H3K27ac/H3K27ac_pooled_sorted_peaks.narrowPeak').text
+            assert pooled.contains('#control=IgG_rep1')
+            assert pooled.indexOf('#replicate_1=H3K27ac_rep1') < pooled.indexOf('#replicate_2=H3K27ac_rep2')
+
+            def idr = new File(params.outdir.toString(), 'idr/H3K27ac/H3K27ac_pooled_sorted_peaks.idr.narrowPeak').text
+            assert idr.contains('#idr=passed')
+
+            def summary = new File(params.outdir.toString(), 'post_processing/final_results/integration_summary.tsv').text
+            assert summary.contains('H3K27ac_rep1\tIgG_rep1')
+            assert summary.contains('H3K27ac_rep2\tIgG_rep1')
+            assert summary.contains('IgG_rep1\tNONE')
+        }
+    }
+}

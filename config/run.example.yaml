@@ -1,0 +1,42 @@
+---
+outdir: results
+
+# Pipeline-wide defaults. Any of these can be overridden on an individual
+# sample below.
+peak_caller: macs2
+skip_trimmed: false
+run_rose2: false
+spikein: false
+pool_replicates: true
+run_pooled_peak_calling: true
+run_idr: true
+run_postprocessing: true
+
+samples:
+  - id: IgG_rep1
+    role: control
+    group: IgG
+    replicate: 1
+    fastq_1: /absolute/path/to/IgG_rep1_R1.fastq.gz
+    fastq_2: /absolute/path/to/IgG_rep1_R2.fastq.gz
+    peak_caller: macs2
+
+  - id: H3K27ac_rep1
+    role: sample
+    group: H3K27ac
+    replicate: 1
+    control_id: IgG_rep1
+    fastq_1: /absolute/path/to/H3K27ac_rep1_R1.fastq.gz
+    fastq_2: /absolute/path/to/H3K27ac_rep1_R2.fastq.gz
+    peak_caller: macs2
+    is_tf: false
+
+  - id: H3K27ac_rep2
+    role: sample
+    group: H3K27ac
+    replicate: 2
+    control_id: IgG_rep1
+    fastq_1: /absolute/path/to/H3K27ac_rep2_R1.fastq.gz
+    fastq_2: /absolute/path/to/H3K27ac_rep2_R2.fastq.gz
+    peak_caller: macs2
+    is_tf: false

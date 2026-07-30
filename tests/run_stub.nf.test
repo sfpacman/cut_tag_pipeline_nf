@@ -1,0 +1,40 @@
+nextflow_pipeline {
+    name "CUT&Tag run.nf CSV stub logic and output contract"
+    script "../run.nf"
+    tag "pipeline"
+    tag "stub"
+    options "-stub-run"
+
+    test("CSV input schedules six expected tasks and publishes zero-byte contract files") {
+        when {
+            params {
+                input                    = "${baseDir}/tests/data/samplesheet.csv"
+                samples                  = null
+                outdir                   = "$outputDir"
+                ref_dir                  = "${baseDir}/debug/stub/ref"
+                run_pooled_peak_calling  = true
+                run_idr                  = true
+                run_postprocessing       = true
+            }
+        }
+
+        then {
+            assert workflow.success
+            assert workflow.trace.failed().size() == 0
+            assert workflow.trace.succeeded().size() == 6
+
+            def manifest = new File("${baseDir}/tests/expected/stub_outputs.txt")
+            assert manifest.isFile()
+            def expected = manifest.readLines()
+                .collect { it.trim() }
+                .findAll { it && !it.startsWith('#') }
+
+            assert expected.size() == 74
+            expected.each { relativePath ->
+                def outputFile = new File(params.outdir.toString(), relativePath)
+                assert outputFile.isFile(): "Missing stub output: ${relativePath}"
+                assert outputFile.length() == 0: "Stub output is not empty: ${relativePath}"
+            }
+        }
+    }
+}
