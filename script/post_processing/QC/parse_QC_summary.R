@@ -15,8 +15,8 @@ parse_bowtie2_qc <- function(path, sample_name) {
     data.frame(
         Sample = sample_name,
         Sequencing_Depth = as.numeric(align_res$V1[1]),
-        Mapped_Frag_Num_hg38_bowtie = as.numeric(align_res$V1[4]) + as.numeric(align_res$V1[5]),
-        Alignment_Rate_hg38_bowtie = as.numeric(alignment_rate),
+        Mapped_Frag_Num_Aligner = as.numeric(align_res$V1[4]) + as.numeric(align_res$V1[5]),
+        Alignment_Rate_Aligner = as.numeric(alignment_rate),
         check.names = FALSE
     )
 }
@@ -38,7 +38,7 @@ parse_picard <- function(path, sample_name) {
     duplication_rate <- as.numeric(metrics$PERCENT_DUPLICATION[1]) * 100
     data.frame(
         Sample = sample_name,
-        Mapped_Frag_Num_hg38_picard = mapped,
+        Mapped_Frag_Num_Deduplicated = mapped,
         Duplication_Rate = duplication_rate,
         Estimated_Library_Size = as.numeric(metrics$ESTIMATED_LIBRARY_SIZE[1]),
         Unique_Frag_Num = mapped * (1 - duplication_rate / 100),

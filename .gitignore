@@ -65,3 +65,7 @@ test_stub_results/
 test_actual_results/
 test_stub_work/
 test_actual_work/
+
+# Python cache files
+__pycache__/
+*.py[cod]

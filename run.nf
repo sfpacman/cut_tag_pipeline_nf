@@ -186,146 +186,208 @@ def parentDirectories(relativeFiles) {
 }
 
 
-def normaliseOutputContract(rawLayout, rawNaming, rawReference, rawRuntime) {
-    def layoutInput = asMap(rawLayout, 'output_layout')
-    def namingInput = asMap(rawNaming, 'output_naming')
-    def referenceInput = asMap(rawReference, 'reference')
-    def runtimeInput = asMap(rawRuntime, 'runtime')
+def mergeContractSection(rawDefaults, rawOverrides, fieldName, expectedKeys) {
+    def defaults = asMap(rawDefaults, "${fieldName}_defaults")
+    def overrides = asMap(rawOverrides, fieldName)
 
-    def layoutDefaults = [
-        samples_publish       : 'samples',
-        pooled_publish        : 'pooled_peaks',
-        idr_publish           : 'idr',
-        postprocess_root      : 'post_processing',
-        postprocess_samples   : 'sample_results',
-        final_results         : 'final_results',
-        sample_dir            : '{sample}',
-        group_dir             : '{group}',
-        fastqc                : 'fastqc',
-        trimmed               : 'trimmed_reads',
-        bam                   : 'alignment/bam',
-        bedgraph              : 'alignment/bed',
-        aligner_summary       : 'alignment/bam/bowtie2_summary',
-        duplicate_summary     : 'alignment/bam/picard_summary',
-        macs2                 : 'peak_calling/macs2',
-        seacr                 : 'peak_calling/SEACR',
-        rose2                 : 'peak_calling/ROSE2',
-        qc_summary            : 'QC_summary',
-        final_bam             : 'bam',
-        final_cpm             : 'cpm',
-        final_peak            : 'peak',
-        final_macs2_peak      : 'peak/macs2',
-        final_seacr_peak      : 'peak/SEACR',
-        final_aligner_qc      : 'QC/bowtie2',
-        final_duplicate_qc    : 'QC/picard',
-        final_fastqc          : 'fastqc',
-        final_fragment_length : 'fragment_length'
+    def missingDefaults = expectedKeys.findAll { key -> !defaults.containsKey(key) }
+    if (missingDefaults) {
+        throw new IllegalArgumentException(
+            "${fieldName}_defaults is missing required keys: ${missingDefaults.sort().join(', ')}"
+        )
+    }
+
+    def unknownDefaults = defaults.keySet().findAll { key -> !(key in expectedKeys) }
+    if (unknownDefaults) {
+        throw new IllegalArgumentException(
+            "${fieldName}_defaults contains unknown keys: ${unknownDefaults.sort().join(', ')}"
+        )
+    }
+
+    def unknownOverrides = overrides.keySet().findAll { key -> !(key in expectedKeys) }
+    if (unknownOverrides) {
+        throw new IllegalArgumentException(
+            "${fieldName} contains unknown keys: ${unknownOverrides.sort().join(', ')}"
+        )
+    }
+
+    def merged = [:]
+    expectedKeys.each { key ->
+        def value = overrides.containsKey(key) ? overrides[key] : defaults[key]
+        if (value == null || value.toString().trim().isEmpty()) {
+            throw new IllegalArgumentException("${fieldName}.${key} must not be empty")
+        }
+        merged[key] = value
+    }
+    return merged
+}
+
+
+def normaliseOutputContract(
+    rawLayoutDefaults,
+    rawNamingDefaults,
+    rawReferenceDefaults,
+    rawRuntimeDefaults,
+    rawLayout,
+    rawNaming,
+    rawReference,
+    rawRuntime
+) {
+    def layoutKeys = [
+        'samples_publish',
+        'pooled_publish',
+        'idr_publish',
+        'postprocess_root',
+        'postprocess_samples',
+        'final_results',
+        'sample_dir',
+        'group_dir',
+        'fastqc',
+        'trimmed',
+        'bam',
+        'bedgraph',
+        'aligner_summary',
+        'duplicate_summary',
+        'macs2',
+        'seacr',
+        'rose2',
+        'qc_summary',
+        'final_bam',
+        'final_cpm',
+        'final_peak',
+        'final_macs2_peak',
+        'final_seacr_peak',
+        'final_aligner_qc',
+        'final_duplicate_qc',
+        'final_fastqc',
+        'final_fragment_length'
+    ]
+    def namingKeys = [
+        'contract',
+        'alignment_stem',
+        'trimmed_r1_paired',
+        'trimmed_r1_unpaired',
+        'trimmed_r2_paired',
+        'trimmed_r2_unpaired',
+        'raw_bam',
+        'sequence_depth',
+        'sorted_bam',
+        'rmdup_bam',
+        'filtered_bam',
+        'filtered_bai',
+        'name_fixed_bam',
+        'cpm_bigwig',
+        'scale_factor',
+        'fragment_length',
+        'aligner_log',
+        'duplicate_metrics',
+        'bedgraph',
+        'fastqc_r1',
+        'fastqc_r2',
+        'qc_summary',
+        'no_peak_frip',
+        'macs2_peak',
+        'macs2_sorted_peak',
+        'macs2_summary',
+        'seacr_control_peak',
+        'seacr_no_control_peak',
+        'spike_bam',
+        'spike_sequence_depth',
+        'spike_aligner_log',
+        'pooled_peak',
+        'pooled_summary',
+        'idr_peak',
+        'idr_summary',
+        'final_qc_summary',
+        'final_frip_summary',
+        'run_summary'
+    ]
+    def referenceKeys = [
+        'adapters',
+        'bowtie2_index',
+        'target_bed',
+        'chrom_sizes',
+        'spikein_index'
+    ]
+    def runtimeKeys = [
+        'genome',
+        'aligner',
+        'min_mapq',
+        'effective_genome_size',
+        'macs2_genome_size',
+        'idr_threshold',
+        'rose2_genome'
     ]
 
-    def namingDefaults = [
-        contract                : 'output-contract.tsv',
-        alignment_stem          : '{sample}_{genome}_{aligner}',
-        trimmed_r1_paired       : '{sample}_1P.fastq.gz',
-        trimmed_r1_unpaired     : '{sample}_1U.fastq.gz',
-        trimmed_r2_paired       : '{sample}_2P.fastq.gz',
-        trimmed_r2_unpaired     : '{sample}_2U.fastq.gz',
-        raw_bam                 : '{alignment_stem}.bam',
-        sequence_depth          : '{alignment_stem}.seqDepth',
-        sorted_bam              : '{alignment_stem}_sorted.bam',
-        rmdup_bam               : '{alignment_stem}_sorted_rmDup.bam',
-        filtered_bam            : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted.bam',
-        filtered_bai            : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted.bam.bai',
-        name_fixed_bam          : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted_by_name_fixed.bam',
-        cpm_bigwig              : '{alignment_stem}_sorted_CPM.bw',
-        scale_factor            : '{sample}.scaleFactor',
-        fragment_length         : '{sample}_fragmentLen.txt',
-        aligner_log             : '{sample}_{aligner}.log',
-        duplicate_metrics       : '{alignment_stem}_picard_rmDup.txt',
-        bedgraph                : '{alignment_stem}_fragments_normalized.bedgraph',
-        fastqc_r1               : '{sample}_R1_fastqc.html',
-        fastqc_r2               : '{sample}_R2_fastqc.html',
-        qc_summary              : '{sample}_qc_summary.csv',
-        no_peak_frip            : '{sample}.no_peak.frip',
-        macs2_peak              : '{sample}_{genome}_peaks.narrowPeak',
-        macs2_sorted_peak       : '{sample}_{genome}_sorted_peaks.narrowPeak',
-        macs2_summary           : '{sample}_{genome}_macs2_summary.txt',
-        seacr_control_peak      : '{sample}_{genome}_seacr_ctrl.peak.stringent.bed',
-        seacr_no_control_peak   : '{sample}_{genome}_seacr_top0.01.peak.stringent.bed',
-        spike_bam               : '{alignment_stem}_spike-in.bam',
-        spike_sequence_depth    : '{alignment_stem}_spike-in.seqDepth',
-        spike_aligner_log       : '{sample}_spike-in_{aligner}.log',
-        pooled_peak             : '{group}_pooled_sorted_peaks.narrowPeak',
-        pooled_summary          : '{group}_pooled_macs2_summary.txt',
-        idr_peak                : '{group}_pooled_sorted_peaks.idr.narrowPeak',
-        idr_summary             : '{group}_pooled_sorted_peaks_IDR_summary.txt',
-        final_qc_summary        : 'sample_results_QC_summary.csv',
-        final_frip_summary      : 'sample_results_frip_score_summary.txt',
-        run_summary             : 'run_summary.tsv'
-    ]
-
-    def referenceDefaults = [
-        adapters      : 'trimmomatic/adapters/NEBNext-PE.fa',
-        bowtie2_index : 'bowtie2_idx/GRCh38_no_alt_analysis_set_GCA_000001405.15.fasta',
-        target_bed    : 'bowtie2_idx/GRCh38_no_alt_chrom.bed',
-        chrom_sizes   : 'hg38.chrom.sizes',
-        spikein_index : 'bowtie2_idx/ecoli'
-    ]
-
-    def runtimeDefaults = [
-        genome               : 'hg38',
-        aligner              : 'bowtie2',
-        min_mapq             : 2,
-        effective_genome_size: 2913022398,
-        macs2_genome_size    : 'hs',
-        idr_threshold        : '0.05',
-        rose2_genome         : 'HG38'
-    ]
+    def layoutValues = mergeContractSection(
+        rawLayoutDefaults,
+        rawLayout,
+        'output_layout',
+        layoutKeys
+    )
+    def namingValues = mergeContractSection(
+        rawNamingDefaults,
+        rawNaming,
+        'output_naming',
+        namingKeys
+    )
+    def referenceValues = mergeContractSection(
+        rawReferenceDefaults,
+        rawReference,
+        'reference',
+        referenceKeys
+    )
+    def runtimeValues = mergeContractSection(
+        rawRuntimeDefaults,
+        rawRuntime,
+        'runtime',
+        runtimeKeys
+    )
 
     def layout = [:]
-    layoutDefaults.each { key, defaultValue ->
-        layout[key] = requireRelativePath(layoutInput[key] ?: defaultValue, "output_layout.${key}")
+    layoutKeys.each { key ->
+        layout[key] = requireRelativePath(layoutValues[key], "output_layout.${key}")
     }
 
     def naming = [:]
-    namingDefaults.each { key, defaultValue ->
-        naming[key] = requireFileTemplate(namingInput[key] ?: defaultValue, "output_naming.${key}")
+    namingKeys.each { key ->
+        naming[key] = requireFileTemplate(namingValues[key], "output_naming.${key}")
     }
 
     def reference = [:]
-    referenceDefaults.each { key, defaultValue ->
-        reference[key] = requireRelativePath(referenceInput[key] ?: defaultValue, "reference.${key}")
+    referenceKeys.each { key ->
+        reference[key] = requireRelativePath(referenceValues[key], "reference.${key}")
     }
 
     def runtime = [
-        genome               : requireSafeToken(runtimeInput.genome ?: runtimeDefaults.genome, 'runtime.genome'),
-        aligner              : requireSafeToken(runtimeInput.aligner ?: runtimeDefaults.aligner, 'runtime.aligner'),
-        min_mapq             : parseInteger(runtimeInput.min_mapq, runtimeDefaults.min_mapq, 'runtime.min_mapq', 0),
+        genome               : requireSafeToken(runtimeValues.genome, 'runtime.genome'),
+        aligner              : requireSafeToken(runtimeValues.aligner, 'runtime.aligner'),
+        min_mapq             : parseInteger(runtimeValues.min_mapq, null, 'runtime.min_mapq', 0),
         effective_genome_size: parseInteger(
-            runtimeInput.effective_genome_size,
-            runtimeDefaults.effective_genome_size,
+            runtimeValues.effective_genome_size,
+            null,
             'runtime.effective_genome_size',
             1
         ),
         macs2_genome_size    : requireSafeToken(
-            runtimeInput.macs2_genome_size ?: runtimeDefaults.macs2_genome_size,
+            runtimeValues.macs2_genome_size,
             'runtime.macs2_genome_size'
         ),
         idr_threshold        : parseDecimal(
-            runtimeInput.idr_threshold,
-            runtimeDefaults.idr_threshold,
+            runtimeValues.idr_threshold,
+            null,
             'runtime.idr_threshold',
             new BigDecimal('0'),
             new BigDecimal('1')
         ),
         rose2_genome         : requireSafeToken(
-            runtimeInput.rose2_genome ?: runtimeDefaults.rose2_genome,
+            runtimeValues.rose2_genome,
             'runtime.rose2_genome'
         )
     ]
 
     return [layout: layout, naming: naming, reference: reference, runtime: runtime]
 }
-
 
 def buildSampleOutputs(sampleId, contract) {
     def tokens = [
@@ -983,6 +1045,10 @@ workflow {
     ]
 
     def outputContract = normaliseOutputContract(
+        params.output_layout_defaults,
+        params.output_naming_defaults,
+        params.reference_defaults,
+        params.runtime_defaults,
         params.output_layout,
         params.output_naming,
         params.reference,
