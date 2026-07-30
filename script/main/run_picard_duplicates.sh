@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-set -e
-set -u
+set -euo pipefail
 
-output_dir=$1
-input_bam=$2
-sample_name=$3
-#$projPath/alignment
-output_bam_name=$( basename $input_bam | sed 's/.bam$//g' )
-mkdir -p $output_dir/picard_summary
+usage() {
+    echo 'Usage: run_picard_duplicates.sh --input-bam FILE --sorted-bam FILE --rmdup-bam FILE --metrics FILE' >&2
+}
 
-## Sort by coordinate
-picard SortSam I="${input_bam}" O="$output_dir/${output_bam_name}_sorted.bam" SORT_ORDER=coordinate
+input_bam=''; sorted_bam=''; rmdup_bam=''; metrics=''
+while (( $# > 0 )); do
+    case "$1" in
+        --input-bam) input_bam=${2:-}; shift 2 ;;
+        --sorted-bam) sorted_bam=${2:-}; shift 2 ;;
+        --rmdup-bam) rmdup_bam=${2:-}; shift 2 ;;
+        --metrics) metrics=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
-## mark duplicates
-#picard MarkDuplicates I=$output_dir/${output_bam_name}_sorted.bam O=$output_dir/${output_bam_name}_sorted_dupMarked.bam METRICS_FILE=$output_dir/picard_summary/${output_bam_name}_picard_dupMark.txt
+for required in input_bam sorted_bam rmdup_bam metrics; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ -s "${input_bam}" ]] || { echo "Input BAM not found: ${input_bam}" >&2; exit 1; }
+for output in "${sorted_bam}" "${rmdup_bam}" "${metrics}"; do
+    mkdir -p "$(dirname "${output}")"
+done
 
-## remove duplicates
-picard MarkDuplicates I=$output_dir/${output_bam_name}_sorted.bam O=$output_dir/${output_bam_name}_sorted_rmDup.bam REMOVE_DUPLICATES=true METRICS_FILE=$output_dir/picard_summary/${output_bam_name}_picard_rmDup.txt
+picard SortSam I="${input_bam}" O="${sorted_bam}" SORT_ORDER=coordinate
+picard MarkDuplicates I="${sorted_bam}" O="${rmdup_bam}" \
+    REMOVE_DUPLICATES=true METRICS_FILE="${metrics}"

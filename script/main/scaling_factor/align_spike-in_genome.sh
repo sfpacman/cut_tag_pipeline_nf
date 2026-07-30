@@ -1,26 +1,46 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-spikeInRef=$1
-fastq_1=$2
-fastq_2=$3
-out_dir=$4
-sample_name=$5
-out_summary=$6
-cores=2
+usage() {
+    cat >&2 <<'USAGE'
+Usage: align_spike-in_genome.sh --index-prefix PREFIX --fastq1 FILE --fastq2 FILE \
+  --output-bam FILE --sequence-depth FILE --log FILE [--threads N]
+USAGE
+}
 
-genome=hg38
-out=${sample_name}_${genome}_bowtie2_spike-in
+index_prefix=''; fastq1=''; fastq2=''; output_bam=''; sequence_depth=''; log_file=''
+threads=1
+while (( $# > 0 )); do
+    case "$1" in
+        --index-prefix) index_prefix=${2:-}; shift 2 ;;
+        --fastq1) fastq1=${2:-}; shift 2 ;;
+        --fastq2) fastq2=${2:-}; shift 2 ;;
+        --output-bam) output_bam=${2:-}; shift 2 ;;
+        --sequence-depth) sequence_depth=${2:-}; shift 2 ;;
+        --log) log_file=${2:-}; shift 2 ;;
+        --threads) threads=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
-## bowtie2-build path/to/Ecoli/fasta/Ecoli.fa /path/to/bowtie2Index/Ecoli
-echo "bowtie2 --no-overlap --no-dovetail --end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700 -p ${cores} -x ${spikeInRef} -1 $fastq_1 -2 $fastq_2  2> ${out_summary}.log | samtools view -1  -F 0x04 -b -S /dev/stdin  > $out_dir/${out}.bam"
+for required in index_prefix fastq1 fastq2 output_bam sequence_depth log_file; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ "${threads}" =~ ^[1-9][0-9]*$ ]] || { echo 'threads must be a positive integer' >&2; exit 2; }
+[[ -s "${fastq1}" && -s "${fastq2}" ]] || {
+    echo 'Spike-in FASTQ input is missing or empty' >&2
+    exit 1
+}
 
-bowtie2  --mm -p $cores --end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700 \
- -x ${spikeInRef} -1 $fastq_1 -2 $fastq_2 2> ${out_summary}.log | samtools view -1  -F 0x04 -b -S /dev/stdin  > $out_dir/${out}.bam
+mkdir -p "$(dirname "${output_bam}")" "$(dirname "${sequence_depth}")" "$(dirname "${log_file}")"
+bowtie2 --mm -p "${threads}" --end-to-end --very-sensitive \
+    --no-mixed --no-discordant --phred33 -I 10 -X 700 \
+    -x "${index_prefix}" -1 "${fastq1}" -2 "${fastq2}" 2> "${log_file}" \
+    | samtools view -1 -F 0x04 -b -S /dev/stdin > "${output_bam}"
 
-#bowtie2 --no-overlap --no-dovetail --end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700 -p ${cores} -x ${spikeInRef} -1 $fastq_1 -2 $fastq_2  2> $out_dir/${out_summary}.log | samtools view -1  -F 0x04 -b -S /dev/stdin  > $out_dir/${out}.bam
-
-seqDepth=$( samtools view -F 0x04 $out_dir/${out}.bam | cut -f 1 | sort | uniq | wc -l )
-#seqDepth=$((seqDepthDouble/2))
-echo $seqDepth > $out_dir/${out}.seqDepth
-
+samtools view -F 0x04 "${output_bam}" \
+    | cut -f 1 \
+    | sort -u \
+    | wc -l \
+    | awk '{print $1}' > "${sequence_depth}"

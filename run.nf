@@ -3,16 +3,13 @@
 nextflow.enable.dsl = 2
 
 /*
- * Stage 2 DSL2 driver for the CUT&Tag pipeline.
+ * Stage 3 DSL2 driver for the CUT&Tag pipeline.
  *
  * Sample metadata can be supplied either as a YAML `samples:` list loaded
  * through Nextflow's `-params-file` option or as a CSV samplesheet supplied
- * with `--input`. Both formats are normalised into the same metadata model
- * before any process is invoked.
- *
- * Current implementation deliberately wraps the legacy shell entry points.
- * The wrappers give us explicit data dependencies now; each shell stage can
- * subsequently be replaced by an nf-core module without changing this flow.
+ * with `--input`. Output directories and filenames are normalised once into
+ * an explicit per-sample contract. The workflow and shell entry points use
+ * that same contract, so neither layer has to guess another layer's paths.
  */
 
 
@@ -36,12 +33,57 @@ def parseBoolean(value, defaultValue, fieldName) {
 }
 
 
+def parseInteger(value, defaultValue, fieldName, minimum) {
+    def candidate = value == null || value.toString().trim().isEmpty() ? defaultValue : value
+    def parsed = null
+    try {
+        parsed = candidate.toString().toInteger()
+    }
+    catch (Exception ignored) {
+        throw new IllegalArgumentException("${fieldName} must be an integer; received '${value}'")
+    }
+    if (parsed < minimum) {
+        throw new IllegalArgumentException("${fieldName} must be >= ${minimum}; received '${parsed}'")
+    }
+    return parsed
+}
+
+
+def parseDecimal(value, defaultValue, fieldName, minimum, maximum) {
+    def candidate = value == null || value.toString().trim().isEmpty() ? defaultValue : value
+    def parsed = null
+    try {
+        parsed = new BigDecimal(candidate.toString())
+    }
+    catch (Exception ignored) {
+        throw new IllegalArgumentException("${fieldName} must be numeric; received '${value}'")
+    }
+    if (parsed < minimum || parsed > maximum) {
+        throw new IllegalArgumentException(
+            "${fieldName} must be between ${minimum} and ${maximum}; received '${parsed}'"
+        )
+    }
+    return parsed.toPlainString()
+}
+
+
 def firstPresent(raw, fieldNames) {
     def fieldName = fieldNames.find { candidate ->
         def value = raw[candidate]
         value != null && !value.toString().trim().isEmpty()
     }
     return fieldName == null ? null : raw[fieldName]
+}
+
+
+def asMap(value, fieldName) {
+    if (value == null) {
+        return [:]
+    }
+    if (!(value instanceof Map)) {
+        throw new IllegalArgumentException("${fieldName} must be a mapping")
+    }
+    return value
 }
 
 
@@ -71,10 +113,359 @@ def requireSafeIdentifier(value, fieldName) {
 }
 
 
+def requireSafeToken(value, fieldName) {
+    return requireSafeIdentifier(value, fieldName)
+}
+
+
+def requireRelativePath(value, fieldName) {
+    def pathString = value?.toString()?.trim()?.replace('\\', '/')
+    if (!pathString) {
+        throw new IllegalArgumentException("Missing required output path '${fieldName}'")
+    }
+    if (pathString.contains('\t') || pathString.contains('\n') || pathString.contains('\r')) {
+        throw new IllegalArgumentException("${fieldName} contains a tab or newline")
+    }
+    if (pathString.startsWith('/') || pathString ==~ /[A-Za-z]:\/.*/) {
+        throw new IllegalArgumentException("${fieldName} must be relative to its configured output root")
+    }
+
+    def segments = pathString.split('/') as List
+    if (segments.any { segment ->
+        !segment || segment in ['.', '..'] || !(segment ==~ /[A-Za-z0-9][A-Za-z0-9_.{}-]*/)
+    }) {
+        throw new IllegalArgumentException(
+            "${fieldName} '${pathString}' must contain only safe relative path segments"
+        )
+    }
+    return segments.join('/')
+}
+
+
+def requireFileTemplate(value, fieldName) {
+    def template = value?.toString()?.trim()
+    if (!template) {
+        throw new IllegalArgumentException("Missing required filename template '${fieldName}'")
+    }
+    if (template.contains('/') || template.contains('\\') || template.contains('\t') ||
+        template.contains('\n') || template.contains('\r')) {
+        throw new IllegalArgumentException("${fieldName} must render to a filename, not a path")
+    }
+    if (!(template ==~ /[A-Za-z0-9_.{}-]+/)) {
+        throw new IllegalArgumentException("${fieldName} contains unsupported characters")
+    }
+    return template
+}
+
+
+def renderTemplate(template, tokens, fieldName, allowPath) {
+    def rendered = template.toString()
+    tokens.each { key, value ->
+        rendered = rendered.replace("{${key}}", value.toString())
+    }
+    if (rendered ==~ /.*\{[^{}]+\}.*/) {
+        throw new IllegalArgumentException(
+            "${fieldName} contains an unknown or unresolved placeholder after rendering: '${rendered}'"
+        )
+    }
+    return allowPath ? requireRelativePath(rendered, fieldName) :
+        requireSafeIdentifier(rendered, fieldName)
+}
+
+
+def joinRelativePath(parent, child) {
+    return "${parent}/${child}"
+}
+
+
+def parentDirectories(relativeFiles) {
+    return relativeFiles.collect { relativeFile ->
+        def parent = java.nio.file.Paths.get(relativeFile).getParent()
+        parent == null ? null : parent.toString().replace('\\', '/')
+    }.findAll { parent -> parent != null }.unique().sort()
+}
+
+
+def normaliseOutputContract(rawLayout, rawNaming, rawReference, rawRuntime) {
+    def layoutInput = asMap(rawLayout, 'output_layout')
+    def namingInput = asMap(rawNaming, 'output_naming')
+    def referenceInput = asMap(rawReference, 'reference')
+    def runtimeInput = asMap(rawRuntime, 'runtime')
+
+    def layoutDefaults = [
+        samples_publish       : 'samples',
+        pooled_publish        : 'pooled_peaks',
+        idr_publish           : 'idr',
+        postprocess_root      : 'post_processing',
+        postprocess_samples   : 'sample_results',
+        final_results         : 'final_results',
+        sample_dir            : '{sample}',
+        group_dir             : '{group}',
+        fastqc                : 'fastqc',
+        trimmed               : 'trimmed_reads',
+        bam                   : 'alignment/bam',
+        bedgraph              : 'alignment/bed',
+        aligner_summary       : 'alignment/bam/bowtie2_summary',
+        duplicate_summary     : 'alignment/bam/picard_summary',
+        macs2                 : 'peak_calling/macs2',
+        seacr                 : 'peak_calling/SEACR',
+        rose2                 : 'peak_calling/ROSE2',
+        qc_summary            : 'QC_summary',
+        final_bam             : 'bam',
+        final_cpm             : 'cpm',
+        final_peak            : 'peak',
+        final_macs2_peak      : 'peak/macs2',
+        final_seacr_peak      : 'peak/SEACR',
+        final_aligner_qc      : 'QC/bowtie2',
+        final_duplicate_qc    : 'QC/picard',
+        final_fastqc          : 'fastqc',
+        final_fragment_length : 'fragment_length'
+    ]
+
+    def namingDefaults = [
+        contract                : 'output-contract.tsv',
+        alignment_stem          : '{sample}_{genome}_{aligner}',
+        trimmed_r1_paired       : '{sample}_1P.fastq.gz',
+        trimmed_r1_unpaired     : '{sample}_1U.fastq.gz',
+        trimmed_r2_paired       : '{sample}_2P.fastq.gz',
+        trimmed_r2_unpaired     : '{sample}_2U.fastq.gz',
+        raw_bam                 : '{alignment_stem}.bam',
+        sequence_depth          : '{alignment_stem}.seqDepth',
+        sorted_bam              : '{alignment_stem}_sorted.bam',
+        rmdup_bam               : '{alignment_stem}_sorted_rmDup.bam',
+        filtered_bam            : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted.bam',
+        filtered_bai            : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted.bam.bai',
+        name_fixed_bam          : '{alignment_stem}_sorted_rmDup_qualityScore_{mapq}_sorted_by_name_fixed.bam',
+        cpm_bigwig              : '{alignment_stem}_sorted_CPM.bw',
+        scale_factor            : '{sample}.scaleFactor',
+        fragment_length         : '{sample}_fragmentLen.txt',
+        aligner_log             : '{sample}_{aligner}.log',
+        duplicate_metrics       : '{alignment_stem}_picard_rmDup.txt',
+        bedgraph                : '{alignment_stem}_fragments_normalized.bedgraph',
+        fastqc_r1               : '{sample}_R1_fastqc.html',
+        fastqc_r2               : '{sample}_R2_fastqc.html',
+        qc_summary              : '{sample}_qc_summary.csv',
+        no_peak_frip            : '{sample}.no_peak.frip',
+        macs2_peak              : '{sample}_{genome}_peaks.narrowPeak',
+        macs2_sorted_peak       : '{sample}_{genome}_sorted_peaks.narrowPeak',
+        macs2_summary           : '{sample}_{genome}_macs2_summary.txt',
+        seacr_control_peak      : '{sample}_{genome}_seacr_ctrl.peak.stringent.bed',
+        seacr_no_control_peak   : '{sample}_{genome}_seacr_top0.01.peak.stringent.bed',
+        spike_bam               : '{alignment_stem}_spike-in.bam',
+        spike_sequence_depth    : '{alignment_stem}_spike-in.seqDepth',
+        spike_aligner_log       : '{sample}_spike-in_{aligner}.log',
+        pooled_peak             : '{group}_pooled_sorted_peaks.narrowPeak',
+        pooled_summary          : '{group}_pooled_macs2_summary.txt',
+        idr_peak                : '{group}_pooled_sorted_peaks.idr.narrowPeak',
+        idr_summary             : '{group}_pooled_sorted_peaks_IDR_summary.txt',
+        final_qc_summary        : 'sample_results_QC_summary.csv',
+        final_frip_summary      : 'sample_results_frip_score_summary.txt',
+        run_summary             : 'run_summary.tsv'
+    ]
+
+    def referenceDefaults = [
+        adapters      : 'trimmomatic/adapters/NEBNext-PE.fa',
+        bowtie2_index : 'bowtie2_idx/GRCh38_no_alt_analysis_set_GCA_000001405.15.fasta',
+        target_bed    : 'bowtie2_idx/GRCh38_no_alt_chrom.bed',
+        chrom_sizes   : 'hg38.chrom.sizes',
+        spikein_index : 'bowtie2_idx/ecoli'
+    ]
+
+    def runtimeDefaults = [
+        genome               : 'hg38',
+        aligner              : 'bowtie2',
+        min_mapq             : 2,
+        effective_genome_size: 2913022398,
+        macs2_genome_size    : 'hs',
+        idr_threshold        : '0.05',
+        rose2_genome         : 'HG38'
+    ]
+
+    def layout = [:]
+    layoutDefaults.each { key, defaultValue ->
+        layout[key] = requireRelativePath(layoutInput[key] ?: defaultValue, "output_layout.${key}")
+    }
+
+    def naming = [:]
+    namingDefaults.each { key, defaultValue ->
+        naming[key] = requireFileTemplate(namingInput[key] ?: defaultValue, "output_naming.${key}")
+    }
+
+    def reference = [:]
+    referenceDefaults.each { key, defaultValue ->
+        reference[key] = requireRelativePath(referenceInput[key] ?: defaultValue, "reference.${key}")
+    }
+
+    def runtime = [
+        genome               : requireSafeToken(runtimeInput.genome ?: runtimeDefaults.genome, 'runtime.genome'),
+        aligner              : requireSafeToken(runtimeInput.aligner ?: runtimeDefaults.aligner, 'runtime.aligner'),
+        min_mapq             : parseInteger(runtimeInput.min_mapq, runtimeDefaults.min_mapq, 'runtime.min_mapq', 0),
+        effective_genome_size: parseInteger(
+            runtimeInput.effective_genome_size,
+            runtimeDefaults.effective_genome_size,
+            'runtime.effective_genome_size',
+            1
+        ),
+        macs2_genome_size    : requireSafeToken(
+            runtimeInput.macs2_genome_size ?: runtimeDefaults.macs2_genome_size,
+            'runtime.macs2_genome_size'
+        ),
+        idr_threshold        : parseDecimal(
+            runtimeInput.idr_threshold,
+            runtimeDefaults.idr_threshold,
+            'runtime.idr_threshold',
+            new BigDecimal('0'),
+            new BigDecimal('1')
+        ),
+        rose2_genome         : requireSafeToken(
+            runtimeInput.rose2_genome ?: runtimeDefaults.rose2_genome,
+            'runtime.rose2_genome'
+        )
+    ]
+
+    return [layout: layout, naming: naming, reference: reference, runtime: runtime]
+}
+
+
+def buildSampleOutputs(sampleId, contract) {
+    def tokens = [
+        sample : sampleId,
+        genome : contract.runtime.genome,
+        aligner: contract.runtime.aligner,
+        mapq    : contract.runtime.min_mapq.toString()
+    ]
+
+    def alignmentStem = renderTemplate(
+        contract.naming.alignment_stem,
+        tokens,
+        'output_naming.alignment_stem',
+        false
+    )
+    tokens.alignment_stem = alignmentStem
+
+    def rootDir = renderTemplate(
+        contract.layout.sample_dir,
+        tokens,
+        'output_layout.sample_dir',
+        true
+    )
+
+    def names = [:]
+    contract.naming.each { key, template ->
+        if (!(key in ['alignment_stem', 'pooled_peak', 'pooled_summary', 'idr_peak', 'idr_summary',
+                      'final_qc_summary', 'final_frip_summary', 'run_summary'])) {
+            names[key] = renderTemplate(template, tokens, "output_naming.${key}", false)
+        }
+    }
+
+    def files = [
+        contract              : names.contract,
+        trimmed_r1_paired     : joinRelativePath(contract.layout.trimmed, names.trimmed_r1_paired),
+        trimmed_r1_unpaired   : joinRelativePath(contract.layout.trimmed, names.trimmed_r1_unpaired),
+        trimmed_r2_paired     : joinRelativePath(contract.layout.trimmed, names.trimmed_r2_paired),
+        trimmed_r2_unpaired   : joinRelativePath(contract.layout.trimmed, names.trimmed_r2_unpaired),
+        raw_bam               : joinRelativePath(contract.layout.bam, names.raw_bam),
+        sequence_depth        : joinRelativePath(contract.layout.bam, names.sequence_depth),
+        sorted_bam            : joinRelativePath(contract.layout.bam, names.sorted_bam),
+        rmdup_bam             : joinRelativePath(contract.layout.bam, names.rmdup_bam),
+        filtered_bam          : joinRelativePath(contract.layout.bam, names.filtered_bam),
+        filtered_bai          : joinRelativePath(contract.layout.bam, names.filtered_bai),
+        name_fixed_bam        : joinRelativePath(contract.layout.bam, names.name_fixed_bam),
+        cpm_bigwig            : joinRelativePath(contract.layout.bam, names.cpm_bigwig),
+        scale_factor          : joinRelativePath(contract.layout.bam, names.scale_factor),
+        fragment_length       : joinRelativePath(contract.layout.bam, names.fragment_length),
+        aligner_log           : joinRelativePath(contract.layout.aligner_summary, names.aligner_log),
+        duplicate_metrics     : joinRelativePath(contract.layout.duplicate_summary, names.duplicate_metrics),
+        bedgraph              : joinRelativePath(contract.layout.bedgraph, names.bedgraph),
+        fastqc_r1             : joinRelativePath(contract.layout.fastqc, names.fastqc_r1),
+        fastqc_r2             : joinRelativePath(contract.layout.fastqc, names.fastqc_r2),
+        qc_summary            : joinRelativePath(contract.layout.qc_summary, names.qc_summary),
+        no_peak_frip          : joinRelativePath(contract.layout.qc_summary, names.no_peak_frip),
+        macs2_peak            : joinRelativePath(contract.layout.macs2, names.macs2_peak),
+        macs2_sorted_peak     : joinRelativePath(contract.layout.macs2, names.macs2_sorted_peak),
+        macs2_summary         : joinRelativePath(contract.layout.macs2, names.macs2_summary),
+        seacr_control_peak    : joinRelativePath(contract.layout.seacr, names.seacr_control_peak),
+        seacr_no_control_peak : joinRelativePath(contract.layout.seacr, names.seacr_no_control_peak),
+        spike_bam             : joinRelativePath(contract.layout.bam, names.spike_bam),
+        spike_sequence_depth  : joinRelativePath(contract.layout.bam, names.spike_sequence_depth),
+        spike_aligner_log     : joinRelativePath(contract.layout.aligner_summary, names.spike_aligner_log)
+    ]
+
+    def collisions = files.groupBy { key, value -> value }.findAll { path, entries -> entries.size() > 1 }
+    if (collisions) {
+        throw new IllegalArgumentException(
+            "Sample '${sampleId}' output templates render to duplicate paths: ${collisions.keySet().sort()}"
+        )
+    }
+
+    return [
+        root_dir : rootDir,
+        dirs     : [
+            fastqc          : contract.layout.fastqc,
+            trimmed         : contract.layout.trimmed,
+            bam             : contract.layout.bam,
+            bedgraph        : contract.layout.bedgraph,
+            aligner_summary : contract.layout.aligner_summary,
+            duplicate_summary: contract.layout.duplicate_summary,
+            macs2           : contract.layout.macs2,
+            seacr           : contract.layout.seacr,
+            rose2           : contract.layout.rose2,
+            qc_summary      : contract.layout.qc_summary
+        ],
+        files    : files
+    ]
+}
+
+
+def buildGroupOutputs(groupId, contract) {
+    def tokens = [group: groupId]
+    def rootDir = renderTemplate(
+        contract.layout.group_dir,
+        tokens,
+        'output_layout.group_dir',
+        true
+    )
+    return [
+        root_dir: rootDir,
+        files   : [
+            pooled_peak   : renderTemplate(contract.naming.pooled_peak, tokens, 'output_naming.pooled_peak', false),
+            pooled_summary: renderTemplate(contract.naming.pooled_summary, tokens, 'output_naming.pooled_summary', false),
+            idr_peak      : renderTemplate(contract.naming.idr_peak, tokens, 'output_naming.idr_peak', false),
+            idr_summary   : renderTemplate(contract.naming.idr_summary, tokens, 'output_naming.idr_summary', false)
+        ]
+    ]
+}
+
+
+def buildRunOutputs(contract) {
+    def postRoot = contract.layout.postprocess_root
+    def sampleResults = joinRelativePath(postRoot, contract.layout.postprocess_samples)
+    def finalResults = joinRelativePath(postRoot, contract.layout.final_results)
+    return [
+        postprocess_root       : postRoot,
+        sample_results         : sampleResults,
+        final_results          : finalResults,
+        final_bam              : joinRelativePath(finalResults, contract.layout.final_bam),
+        final_cpm              : joinRelativePath(finalResults, contract.layout.final_cpm),
+        final_peak             : joinRelativePath(finalResults, contract.layout.final_peak),
+        final_macs2_peak       : joinRelativePath(finalResults, contract.layout.final_macs2_peak),
+        final_seacr_peak       : joinRelativePath(finalResults, contract.layout.final_seacr_peak),
+        final_aligner_qc       : joinRelativePath(finalResults, contract.layout.final_aligner_qc),
+        final_duplicate_qc     : joinRelativePath(finalResults, contract.layout.final_duplicate_qc),
+        final_fastqc           : joinRelativePath(finalResults, contract.layout.final_fastqc),
+        final_fragment_length  : joinRelativePath(finalResults, contract.layout.final_fragment_length),
+        final_qc_summary       : joinRelativePath(finalResults, contract.naming.final_qc_summary),
+        final_frip_summary     : joinRelativePath(finalResults, contract.naming.final_frip_summary),
+        run_summary            : joinRelativePath(postRoot, contract.naming.run_summary),
+        contract_name          : contract.naming.contract
+    ]
+}
+
+
 def normaliseSamples(rawSamples, defaults) {
     if (!(rawSamples instanceof List) || rawSamples.isEmpty()) {
         throw new IllegalArgumentException(
-            "No sample records were supplied by the YAML samples list or CSV samplesheet."
+            'No sample records were supplied by the YAML samples list or CSV samplesheet.'
         )
     }
 
@@ -102,16 +493,7 @@ def normaliseSamples(rawSamples, defaults) {
         def group = requireSafeIdentifier(groupValue ?: id, "samples[${index}].group")
 
         def replicateValue = firstPresent(raw, ['replicate', 'rep'])
-        def replicate = null
-        try {
-            replicate = (replicateValue == null ? '1' : replicateValue.toString()).toInteger()
-        }
-        catch (Exception ignored) {
-            throw new IllegalArgumentException("Sample '${id}' replicate must be a positive integer")
-        }
-        if (replicate < 1) {
-            throw new IllegalArgumentException("Sample '${id}' replicate must be >= 1")
-        }
+        def replicate = parseInteger(replicateValue, 1, "samples[${index}].replicate", 1)
 
         def fastq1 = firstPresent(raw, ['fastq_1', 'fastq1', 'r1'])?.toString()?.trim()
         def fastq2 = firstPresent(raw, ['fastq_2', 'fastq2', 'r2'])?.toString()?.trim()
@@ -145,7 +527,11 @@ def normaliseSamples(rawSamples, defaults) {
             skip_trimmed    : parseBoolean(raw.skip_trimmed, defaults.skip_trimmed, "samples[${index}].skip_trimmed"),
             run_rose2       : parseBoolean(raw.run_rose2, defaults.run_rose2, "samples[${index}].run_rose2"),
             spikein         : parseBoolean(raw.spikein, defaults.spikein, "samples[${index}].spikein"),
-            pool_replicates : parseBoolean(raw.pool_replicates, defaults.pool_replicates, "samples[${index}].pool_replicates")
+            pool_replicates : parseBoolean(
+                raw.pool_replicates,
+                defaults.pool_replicates,
+                "samples[${index}].pool_replicates"
+            )
         ]
 
         return [meta: meta, fastq_1: fastq1, fastq_2: fastq2]
@@ -196,69 +582,153 @@ def normaliseSamples(rawSamples, defaults) {
 }
 
 
+def sampleContractText(meta, referenceDir, threads) {
+    def entries = new java.util.LinkedHashMap()
+    entries['contract.schema'] = '1'
+    entries['sample.id'] = meta.id
+    entries['sample.role'] = meta.role
+    entries['sample.group'] = meta.group
+    entries['sample.replicate'] = meta.replicate.toString()
+    entries['sample.peak_caller'] = meta.peak_caller
+    entries['runtime.genome'] = meta.runtime.genome
+    entries['runtime.aligner'] = meta.runtime.aligner
+    entries['runtime.min_mapq'] = meta.runtime.min_mapq.toString()
+    entries['runtime.threads'] = threads.toString()
+    entries['runtime.effective_genome_size'] = meta.runtime.effective_genome_size.toString()
+    entries['runtime.macs2_genome_size'] = meta.runtime.macs2_genome_size
+    entries['runtime.rose2_genome'] = meta.runtime.rose2_genome
+
+    meta.reference.each { key, relativePath ->
+        entries["reference.${key}"] = referenceDir.resolve(relativePath).toString()
+    }
+    meta.output.dirs.each { key, relativePath ->
+        entries["dir.${key}"] = relativePath
+    }
+    meta.output.files.each { key, relativePath ->
+        entries["file.${key}"] = relativePath
+    }
+
+    return entries.collect { key, value -> "${key}\t${value}" }.join('\n')
+}
+
+
+def sampleProcessFiles(meta) {
+    def files = [
+        meta.output.files.raw_bam,
+        meta.output.files.sequence_depth,
+        meta.output.files.sorted_bam,
+        meta.output.files.rmdup_bam,
+        meta.output.files.filtered_bam,
+        meta.output.files.filtered_bai,
+        meta.output.files.name_fixed_bam,
+        meta.output.files.cpm_bigwig,
+        meta.output.files.scale_factor,
+        meta.output.files.aligner_log,
+        meta.output.files.duplicate_metrics,
+        meta.output.files.bedgraph,
+        meta.output.files.fastqc_r1,
+        meta.output.files.fastqc_r2
+    ]
+    if (!meta.skip_trimmed) {
+        files.addAll([
+            meta.output.files.trimmed_r1_paired,
+            meta.output.files.trimmed_r1_unpaired,
+            meta.output.files.trimmed_r2_paired,
+            meta.output.files.trimmed_r2_unpaired
+        ])
+    }
+    if (meta.spikein) {
+        files.addAll([
+            meta.output.files.spike_bam,
+            meta.output.files.spike_sequence_depth,
+            meta.output.files.spike_aligner_log
+        ])
+    }
+    if (meta.peak_caller == 'macs2') {
+        files.addAll([
+            meta.output.files.macs2_peak,
+            meta.output.files.macs2_sorted_peak,
+            meta.output.files.macs2_summary
+        ])
+    }
+    else {
+        files.add(meta.role == 'control' ?
+            meta.output.files.seacr_no_control_peak :
+            meta.output.files.seacr_control_peak)
+    }
+    return files.unique()
+}
+
+
+def primaryPeakPath(meta) {
+    if (meta.peak_caller == 'macs2') {
+        return meta.output.files.macs2_peak
+    }
+    return meta.role == 'control' ?
+        meta.output.files.seacr_no_control_peak :
+        meta.output.files.seacr_control_peak
+}
+
+
 process RUN_CONTROL {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/samples", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true
 
     input:
     tuple val(meta), path(reads)
     path main_scripts
+    path common_scripts
     path reference_dir
+    val samples_publish_dir
 
     output:
-    tuple val(meta), path("${meta.id}"), emit: sample_dir
+    tuple val(meta), path("${meta.output.root_dir}"), emit: sample_dir
 
     script:
-    def skipTrimmed = meta.skip_trimmed.toString()
-    def noRose2     = (!meta.run_rose2).toString()
-    def noSpikein   = (!meta.spikein).toString()
+    def contractText = sampleContractText(meta, reference_dir, task.cpus)
+    def contractPath = "${meta.output.root_dir}/${meta.output.files.contract}"
     """
+    mkdir -p "$(dirname "${contractPath}")"
+    cat > "${contractPath}" <<'CONTRACT_EOF'
+    ${contractText}
+    CONTRACT_EOF
+
     bash "${main_scripts}/run_cut_tag.sh" \
-        "${reads[0]}" \
-        "${reads[1]}" \
-        "${meta.id}" \
-        "${meta.id}" \
-        "${main_scripts}" \
-        "${reference_dir}" \
-        "${skipTrimmed}" \
-        "${noRose2}" \
-        "${noSpikein}" \
-        "${meta.peak_caller}" \
-        "" \
-        "" \
-        "${meta.is_tf}"
+        --fastq1 "${reads[0]}" \
+        --fastq2 "${reads[1]}" \
+        --output-root "${meta.output.root_dir}" \
+        --sample "${meta.id}" \
+        --script-dir "${main_scripts}" \
+        --common-dir "${common_scripts}" \
+        --contract "${contractPath}" \
+        --skip-trimmed "${meta.skip_trimmed}" \
+        --run-rose2 "${meta.run_rose2}" \
+        --spikein "${meta.spikein}" \
+        --peak-caller "${meta.peak_caller}" \
+        --control-bedgraph '' \
+        --control-bam '' \
+        --is-tf "${meta.is_tf}"
     """
 
     stub:
-    def peakStub = meta.peak_caller == 'macs2' ?
-        "touch ${meta.id}/peak_calling/macs2/${meta.id}_hg38_peaks.narrowPeak" :
-        "touch ${meta.id}/peak_calling/SEACR/${meta.id}_hg38_seacr_top0.01.peak.stringent.bed"
+    def contractText = sampleContractText(meta, reference_dir, task.cpus)
+    def contractPath = "${meta.output.root_dir}/${meta.output.files.contract}"
+    def outputFiles = sampleProcessFiles(meta)
+    def mkdirCommands = parentDirectories(outputFiles)
+        .collect { path -> "mkdir -p \"${meta.output.root_dir}/${path}\"" }
+        .join('\n')
+    def touchCommands = outputFiles
+        .collect { path -> "touch \"${meta.output.root_dir}/${path}\"" }
+        .join('\n')
     """
-    mkdir -p \
-        ${meta.id}/alignment/bam/bowtie2_summary \
-        ${meta.id}/alignment/bam/picard_summary \
-        ${meta.id}/alignment/bed \
-        ${meta.id}/fastqc \
-        ${meta.id}/peak_calling/macs2 \
-        ${meta.id}/peak_calling/SEACR \
-        ${meta.id}/QC_summary
-
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam.bai
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted_by_name_fixed.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_CPM.bw
-    touch ${meta.id}/alignment/bam/${meta.id}_fragmentLen.txt
-    touch ${meta.id}/alignment/bam/${meta.id}.scaleFactor
-    touch ${meta.id}/alignment/bam/bowtie2_summary/${meta.id}_bowtie2.log
-    touch ${meta.id}/alignment/bam/picard_summary/${meta.id}_hg38_bowtie2_picard_rmDup.txt
-    touch ${meta.id}/alignment/bed/${meta.id}_hg38_bowtie2_fragments_normalized.bedgraph
-    touch ${meta.id}/fastqc/${meta.id}_R1_fastqc.html
-    touch ${meta.id}/fastqc/${meta.id}_R2_fastqc.html
-    touch ${meta.id}/QC_summary/${meta.id}_qc_summary.csv
-    ${peakStub}
+    mkdir -p "${meta.output.root_dir}"
+    ${mkdirCommands}
+    cat > "${contractPath}" <<'CONTRACT_EOF'
+    ${contractText}
+    CONTRACT_EOF
+    ${touchCommands}
     """
 }
 
@@ -267,65 +737,61 @@ process RUN_SAMPLE_WITH_CONTROL {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/samples", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true
 
     input:
     tuple val(meta), path(reads), val(control_meta), path(control_bam), path(control_bedgraph)
     path main_scripts
+    path common_scripts
     path reference_dir
+    val samples_publish_dir
 
     output:
-    tuple val(meta), path("${meta.id}"), emit: sample_dir
+    tuple val(meta), path("${meta.output.root_dir}"), emit: sample_dir
 
     script:
-    def skipTrimmed = meta.skip_trimmed.toString()
-    def noRose2     = (!meta.run_rose2).toString()
-    def noSpikein   = (!meta.spikein).toString()
+    def contractText = sampleContractText(meta, reference_dir, task.cpus)
+    def contractPath = "${meta.output.root_dir}/${meta.output.files.contract}"
     """
+    mkdir -p "$(dirname "${contractPath}")"
+    cat > "${contractPath}" <<'CONTRACT_EOF'
+    ${contractText}
+    CONTRACT_EOF
+
     bash "${main_scripts}/run_cut_tag.sh" \
-        "${reads[0]}" \
-        "${reads[1]}" \
-        "${meta.id}" \
-        "${meta.id}" \
-        "${main_scripts}" \
-        "${reference_dir}" \
-        "${skipTrimmed}" \
-        "${noRose2}" \
-        "${noSpikein}" \
-        "${meta.peak_caller}" \
-        "${control_bedgraph}" \
-        "${control_bam}" \
-        "${meta.is_tf}"
+        --fastq1 "${reads[0]}" \
+        --fastq2 "${reads[1]}" \
+        --output-root "${meta.output.root_dir}" \
+        --sample "${meta.id}" \
+        --script-dir "${main_scripts}" \
+        --common-dir "${common_scripts}" \
+        --contract "${contractPath}" \
+        --skip-trimmed "${meta.skip_trimmed}" \
+        --run-rose2 "${meta.run_rose2}" \
+        --spikein "${meta.spikein}" \
+        --peak-caller "${meta.peak_caller}" \
+        --control-bedgraph "${control_bedgraph}" \
+        --control-bam "${control_bam}" \
+        --is-tf "${meta.is_tf}"
     """
 
     stub:
-    def peakStub = meta.peak_caller == 'macs2' ?
-        "touch ${meta.id}/peak_calling/macs2/${meta.id}_hg38_peaks.narrowPeak" :
-        "touch ${meta.id}/peak_calling/SEACR/${meta.id}_hg38_seacr_ctrl.peak.stringent.bed"
+    def contractText = sampleContractText(meta, reference_dir, task.cpus)
+    def contractPath = "${meta.output.root_dir}/${meta.output.files.contract}"
+    def outputFiles = sampleProcessFiles(meta)
+    def mkdirCommands = parentDirectories(outputFiles)
+        .collect { path -> "mkdir -p \"${meta.output.root_dir}/${path}\"" }
+        .join('\n')
+    def touchCommands = outputFiles
+        .collect { path -> "touch \"${meta.output.root_dir}/${path}\"" }
+        .join('\n')
     """
-    mkdir -p \
-        ${meta.id}/alignment/bam/bowtie2_summary \
-        ${meta.id}/alignment/bam/picard_summary \
-        ${meta.id}/alignment/bed \
-        ${meta.id}/fastqc \
-        ${meta.id}/peak_calling/macs2 \
-        ${meta.id}/peak_calling/SEACR \
-        ${meta.id}/QC_summary
-
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam.bai
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted_by_name_fixed.bam
-    touch ${meta.id}/alignment/bam/${meta.id}_hg38_bowtie2_sorted_CPM.bw
-    touch ${meta.id}/alignment/bam/${meta.id}_fragmentLen.txt
-    touch ${meta.id}/alignment/bam/${meta.id}.scaleFactor
-    touch ${meta.id}/alignment/bam/bowtie2_summary/${meta.id}_bowtie2.log
-    touch ${meta.id}/alignment/bam/picard_summary/${meta.id}_hg38_bowtie2_picard_rmDup.txt
-    touch ${meta.id}/alignment/bed/${meta.id}_hg38_bowtie2_fragments_normalized.bedgraph
-    touch ${meta.id}/fastqc/${meta.id}_R1_fastqc.html
-    touch ${meta.id}/fastqc/${meta.id}_R2_fastqc.html
-    touch ${meta.id}/QC_summary/${meta.id}_qc_summary.csv
-    ${peakStub}
+    mkdir -p "${meta.output.root_dir}"
+    ${mkdirCommands}
+    cat > "${contractPath}" <<'CONTRACT_EOF'
+    ${contractText}
+    CONTRACT_EOF
+    ${touchCommands}
     """
 }
 
@@ -334,29 +800,34 @@ process RUN_POOLED_MACS2 {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/pooled_peaks", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${pooled_publish_dir}", mode: params.publish_dir_mode, overwrite: true
 
     input:
     tuple val(meta), val(replicate_meta), path(replicate_bams), path(control_bam)
     path pooled_scripts
+    val pooled_publish_dir
 
     output:
-    tuple val(meta), path("${meta.id}/${meta.id}_pooled_sorted_peaks.narrowPeak"), emit: peak
+    tuple val(meta), path("${meta.output.root_dir}/${meta.output.files.pooled_peak}"), emit: peak
+    tuple val(meta), path("${meta.output.root_dir}/${meta.output.files.pooled_summary}"), emit: summary
 
     script:
-    def bamArgs = replicate_bams.collect { bam -> "\"${bam}\"" }.join(' ')
+    def bamArgs = replicate_bams.collect { bam -> "--replicate-bam \"${bam}\"" }.join(' ')
     """
-    mkdir -p "${meta.id}"
+    mkdir -p "${meta.output.root_dir}"
     bash "${pooled_scripts}/pooled_run_macs2.sh" \
-        "${meta.id}/${meta.id}" \
-        "${control_bam}" \
+        --output-peak "${meta.output.root_dir}/${meta.output.files.pooled_peak}" \
+        --output-summary "${meta.output.root_dir}/${meta.output.files.pooled_summary}" \
+        --control-bam "${control_bam}" \
+        --genome-size "${meta.runtime.macs2_genome_size}" \
         ${bamArgs}
     """
 
     stub:
     """
-    mkdir -p ${meta.id}
-    touch ${meta.id}/${meta.id}_pooled_sorted_peaks.narrowPeak
+    mkdir -p "${meta.output.root_dir}"
+    touch "${meta.output.root_dir}/${meta.output.files.pooled_peak}"
+    touch "${meta.output.root_dir}/${meta.output.files.pooled_summary}"
     """
 }
 
@@ -365,29 +836,34 @@ process RUN_IDR {
     tag "${meta.id}"
     label 'process_medium'
 
-    publishDir "${params.outdir}/idr", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${idr_publish_dir}", mode: params.publish_dir_mode, overwrite: true
 
     input:
     tuple val(meta), path(replicate_peaks), path(pooled_peak)
     path pooled_scripts
+    val idr_publish_dir
 
     output:
-    tuple val(meta), path("${meta.id}/${meta.id}_pooled_sorted_peaks.idr.narrowPeak"), emit: peak
+    tuple val(meta), path("${meta.output.root_dir}/${meta.output.files.idr_peak}"), emit: peak
+    tuple val(meta), path("${meta.output.root_dir}/${meta.output.files.idr_summary}"), emit: summary
 
     script:
     """
-    mkdir -p "${meta.id}"
+    mkdir -p "${meta.output.root_dir}"
     bash "${pooled_scripts}/run_idr.sh" \
-        "${replicate_peaks[0]}" \
-        "${replicate_peaks[1]}" \
-        "${pooled_peak}" \
-        "${meta.id}"
+        --replicate-peak "${replicate_peaks[0]}" \
+        --replicate-peak "${replicate_peaks[1]}" \
+        --pooled-peak "${pooled_peak}" \
+        --output-peak "${meta.output.root_dir}/${meta.output.files.idr_peak}" \
+        --output-summary "${meta.output.root_dir}/${meta.output.files.idr_summary}" \
+        --threshold "${meta.runtime.idr_threshold}"
     """
 
     stub:
     """
-    mkdir -p ${meta.id}
-    touch ${meta.id}/${meta.id}_pooled_sorted_peaks.idr.narrowPeak
+    mkdir -p "${meta.output.root_dir}"
+    touch "${meta.output.root_dir}/${meta.output.files.idr_peak}"
+    touch "${meta.output.root_dir}/${meta.output.files.idr_summary}"
     """
 }
 
@@ -399,24 +875,24 @@ process RUN_POST_PROCESSING {
     publishDir "${params.outdir}", mode: params.publish_dir_mode, overwrite: true
 
     input:
-    path sample_dirs
+    tuple val(sample_meta), path(sample_dirs)
     path post_scripts
+    path common_scripts
     path qc_scripts
+    val run_output
 
     output:
-    path 'post_processing', emit: results
+    path "${run_output.postprocess_root}", emit: results
 
     script:
     def sampleDirArgs = sample_dirs.collect { sampleDir -> "\"${sampleDir}\"" }.join(' ')
     """
-    mkdir -p post_processing/sample_results
+    mkdir -p "${run_output.sample_results}"
 
     for source_dir in ${sampleDirArgs}; do
         sample_name=\$(basename "\${source_dir}")
-        destination="post_processing/sample_results/\${sample_name}"
+        destination="${run_output.sample_results}/\${sample_name}"
 
-        # Keep upstream task outputs immutable. Hard-link where possible and
-        # fall back to a normal copy when the executor uses another filesystem.
         if ! cp -aL --link "\${source_dir}" "\${destination}" 2>/dev/null; then
             rm -rf "\${destination}"
             cp -aL "\${source_dir}" "\${destination}"
@@ -424,49 +900,74 @@ process RUN_POST_PROCESSING {
     done
 
     bash "${post_scripts}/run_QC.sh" \
-        "${qc_scripts}" \
-        "post_processing/sample_results"
+        --qc-script-dir "${qc_scripts}" \
+        --common-dir "${common_scripts}" \
+        --root-result-dir "${run_output.sample_results}" \
+        --contract-name "${run_output.contract_name}"
 
     bash "${post_scripts}/symlink_final_result.sh" \
-        "\$PWD/post_processing/sample_results" \
-        "\$PWD/post_processing/final_results"
+        --common-dir "${common_scripts}" \
+        --root-result-dir "\$PWD/${run_output.sample_results}" \
+        --final-result-dir "\$PWD/${run_output.final_results}" \
+        --contract-name "${run_output.contract_name}" \
+        --bam-dir "\$PWD/${run_output.final_bam}" \
+        --cpm-dir "\$PWD/${run_output.final_cpm}" \
+        --macs2-peak-dir "\$PWD/${run_output.final_macs2_peak}" \
+        --seacr-peak-dir "\$PWD/${run_output.final_seacr_peak}" \
+        --aligner-qc-dir "\$PWD/${run_output.final_aligner_qc}" \
+        --duplicate-qc-dir "\$PWD/${run_output.final_duplicate_qc}" \
+        --fastqc-dir "\$PWD/${run_output.final_fastqc}" \
+        --fragment-length-dir "\$PWD/${run_output.final_fragment_length}" \
+        --qc-summary "\$PWD/${run_output.final_qc_summary}" \
+        --frip-summary "\$PWD/${run_output.final_frip_summary}"
+
+    source "${common_scripts}/output_contract.sh"
+    printf 'sample\trole\tgroup\treplicate\n' > "${run_output.run_summary}"
+    for sample_dir in "${run_output.sample_results}"/*; do
+        [[ -d "\${sample_dir}" ]] || continue
+        sample_contract="\${sample_dir}/${run_output.contract_name}"
+        printf '%s\t%s\t%s\t%s\n' \
+            "\$(contract_require "\${sample_contract}" sample.id)" \
+            "\$(contract_require "\${sample_contract}" sample.role)" \
+            "\$(contract_require "\${sample_contract}" sample.group)" \
+            "\$(contract_require "\${sample_contract}" sample.replicate)" \
+            >> "${run_output.run_summary}"
+    done
     """
 
     stub:
-    def stubSampleDirArgs = sample_dirs.collect { sampleDir -> "\"${sampleDir}\"" }.join(' ')
+    def finalFiles = sample_meta.collectMany { meta ->
+        def peakSource = primaryPeakPath(meta)
+        def peakType = meta.peak_caller
+        return [
+            joinRelativePath(run_output.final_bam, java.nio.file.Paths.get(meta.output.files.filtered_bam).getFileName().toString()),
+            joinRelativePath(run_output.final_bam, java.nio.file.Paths.get(meta.output.files.filtered_bai).getFileName().toString()),
+            joinRelativePath(run_output.final_cpm, java.nio.file.Paths.get(meta.output.files.cpm_bigwig).getFileName().toString()),
+            joinRelativePath(run_output.final_fragment_length, java.nio.file.Paths.get(meta.output.files.fragment_length).getFileName().toString()),
+            joinRelativePath(run_output.final_fastqc, java.nio.file.Paths.get(meta.output.files.fastqc_r1).getFileName().toString()),
+            joinRelativePath(run_output.final_fastqc, java.nio.file.Paths.get(meta.output.files.fastqc_r2).getFileName().toString()),
+            joinRelativePath(run_output.final_aligner_qc, java.nio.file.Paths.get(meta.output.files.aligner_log).getFileName().toString()),
+            joinRelativePath(run_output.final_duplicate_qc, java.nio.file.Paths.get(meta.output.files.duplicate_metrics).getFileName().toString()),
+            joinRelativePath(
+                meta.peak_caller == 'macs2' ? run_output.final_macs2_peak : run_output.final_seacr_peak,
+                java.nio.file.Paths.get(peakSource).getFileName().toString()
+            )
+        ]
+    }.unique()
+    finalFiles.addAll([
+        run_output.final_qc_summary,
+        run_output.final_frip_summary,
+        run_output.run_summary
+    ])
+    def mkdirCommands = parentDirectories(finalFiles)
+        .collect { path -> "mkdir -p \"${path}\"" }
+        .join('\n')
+    def touchCommands = finalFiles
+        .collect { path -> "touch \"${path}\"" }
+        .join('\n')
     """
-    shopt -s nullglob
-    mkdir -p \
-        post_processing/final_results/bam \
-        post_processing/final_results/cpm \
-        post_processing/final_results/peak \
-        post_processing/final_results/QC/bowtie2 \
-        post_processing/final_results/QC/picard \
-        post_processing/final_results/fastqc \
-        post_processing/final_results/fragment_length
-
-    for source_dir in ${stubSampleDirArgs}; do
-        sample_name=\$(basename "\${source_dir}")
-
-        touch "post_processing/final_results/bam/\${sample_name}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam"
-        touch "post_processing/final_results/bam/\${sample_name}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam.bai"
-        touch "post_processing/final_results/cpm/\${sample_name}_hg38_bowtie2_sorted_CPM.bw"
-        touch "post_processing/final_results/fragment_length/\${sample_name}_fragmentLen.txt"
-        touch "post_processing/final_results/fastqc/\${sample_name}_R1_fastqc.html"
-        touch "post_processing/final_results/fastqc/\${sample_name}_R2_fastqc.html"
-        touch "post_processing/final_results/QC/bowtie2/\${sample_name}_bowtie2.log"
-        touch "post_processing/final_results/QC/picard/\${sample_name}_hg38_bowtie2_picard_rmDup.txt"
-
-        for source_peak in "\${source_dir}"/peak_calling/*/*; do
-            peak_type=\$(basename "\$(dirname "\${source_peak}")")
-            mkdir -p "post_processing/final_results/peak/\${peak_type}"
-            touch "post_processing/final_results/peak/\${peak_type}/\$(basename "\${source_peak}")"
-        done
-    done
-
-    touch post_processing/final_results/sample_results_QC_summary.csv
-    touch post_processing/final_results/sample_results_frip_score_summary.txt
-    touch post_processing/run_summary.tsv
+    ${mkdirCommands}
+    ${touchCommands}
     """
 }
 
@@ -480,6 +981,14 @@ workflow {
         spikein         : parseBoolean(params.spikein, false, 'spikein'),
         pool_replicates : parseBoolean(params.pool_replicates, true, 'pool_replicates')
     ]
+
+    def outputContract = normaliseOutputContract(
+        params.output_layout,
+        params.output_naming,
+        params.reference,
+        params.runtime
+    )
+    def runOutput = buildRunOutputs(outputContract)
 
     def csvInput = params.input?.toString()?.trim()
     def hasYamlSamples = params.samples instanceof List && !params.samples.isEmpty()
@@ -507,10 +1016,6 @@ workflow {
             )
         }
 
-        // splitCsv(header: true) emits each CSV row as a map keyed by its
-        // header. collect() permits cross-row validation (unique IDs,
-        // control references, and replicate membership) before flatMap()
-        // releases validated records into the sample channel.
         ch_records = channel
             .value(csvFile)
             .splitCsv(header: true, strip: true)
@@ -521,18 +1026,28 @@ workflow {
         ch_records = channel.fromList(normaliseSamples(params.samples, defaults))
     }
 
-    ch_main_scripts   = channel.value(file(params.main_script_dir, checkIfExists: true))
-    ch_pooled_scripts = channel.value(file(params.pooled_script_dir, checkIfExists: true))
-    ch_post_scripts   = channel.value(file(params.postprocess_script_dir, checkIfExists: true))
-    ch_qc_scripts     = channel.value(file(params.qc_script_dir, checkIfExists: true))
-    ch_reference_dir  = channel.value(file(params.ref_dir, checkIfExists: true))
+    ch_main_scripts       = channel.value(file(params.main_script_dir, checkIfExists: true))
+    ch_common_scripts     = channel.value(file(params.common_script_dir, checkIfExists: true))
+    ch_pooled_scripts     = channel.value(file(params.pooled_script_dir, checkIfExists: true))
+    ch_post_scripts       = channel.value(file(params.postprocess_script_dir, checkIfExists: true))
+    ch_qc_scripts         = channel.value(file(params.qc_script_dir, checkIfExists: true))
+    ch_reference_dir      = channel.value(file(params.ref_dir, checkIfExists: true))
+    ch_samples_publish    = channel.value(outputContract.layout.samples_publish)
+    ch_pooled_publish     = channel.value(outputContract.layout.pooled_publish)
+    ch_idr_publish        = channel.value(outputContract.layout.idr_publish)
+    ch_run_output         = channel.value(runOutput)
 
     ch_samples = ch_records.map { record ->
+        def meta = record.meta + [
+            output   : buildSampleOutputs(record.meta.id, outputContract),
+            runtime  : outputContract.runtime,
+            reference: outputContract.reference
+        ]
         def reads = [
             file(resolveSamplePath(record.fastq_1, samplePathBase), checkIfExists: true),
             file(resolveSamplePath(record.fastq_2, samplePathBase), checkIfExists: true)
         ]
-        tuple(record.meta, reads)
+        tuple(meta, reads)
     }
 
     ch_by_role = ch_samples.branch { item ->
@@ -540,28 +1055,20 @@ workflow {
         sample : item[0].role == 'sample'
     }
 
-    // 1. Controls run independently and first.
     RUN_CONTROL(
         ch_by_role.control,
         ch_main_scripts,
-        ch_reference_dir
+        ch_common_scripts,
+        ch_reference_dir,
+        ch_samples_publish
     )
 
-    // Turn each completed control directory into the two files required by a
-    // treatment. Their presence is now a real Nextflow dependency.
     ch_control_files = RUN_CONTROL.out.sample_dir.map { meta, sample_dir ->
-        def bam = sample_dir.resolve(
-            "alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam"
-        )
-        def bedgraph = sample_dir.resolve(
-            "alignment/bed/${meta.id}_hg38_bowtie2_fragments_normalized.bedgraph"
-        )
+        def bam = sample_dir.resolve(meta.output.files.filtered_bam)
+        def bedgraph = sample_dir.resolve(meta.output.files.bedgraph)
         tuple(meta.id, meta, bam, bedgraph)
     }
 
-    // 2. A treatment is released only when its declared control has produced
-    // both BAM and bedGraph files. combine(by: 0) supports one control feeding
-    // multiple treatment samples.
     ch_treatment_keyed = ch_by_role.sample.map { meta, reads ->
         tuple(meta.control_id, meta, reads)
     }
@@ -575,10 +1082,11 @@ workflow {
     RUN_SAMPLE_WITH_CONTROL(
         ch_treatments_with_control,
         ch_main_scripts,
-        ch_reference_dir
+        ch_common_scripts,
+        ch_reference_dir,
+        ch_samples_publish
     )
 
-    // 3. Build deterministic replicate groups from completed MACS2 samples.
     ch_grouped_replicates = RUN_SAMPLE_WITH_CONTROL.out.sample_dir
         .filter { meta, sample_dir ->
             meta.pool_replicates && meta.peak_caller == 'macs2'
@@ -588,14 +1096,12 @@ workflow {
                 id          : meta.group,
                 single_end  : false,
                 control_id  : meta.control_id,
-                peak_caller : meta.peak_caller
+                peak_caller : meta.peak_caller,
+                runtime     : meta.runtime,
+                output      : buildGroupOutputs(meta.group, outputContract)
             ]
-            def bam = sample_dir.resolve(
-                "alignment/bam/${meta.id}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam"
-            )
-            def peak = sample_dir.resolve(
-                "peak_calling/macs2/${meta.id}_hg38_peaks.narrowPeak"
-            )
+            def bam = sample_dir.resolve(meta.output.files.filtered_bam)
+            def peak = sample_dir.resolve(meta.output.files.macs2_peak)
             tuple(group_meta, meta, bam, peak)
         }
         .groupTuple(by: 0)
@@ -615,19 +1121,21 @@ workflow {
         }
 
     if (parseBoolean(params.run_pooled_peak_calling, true, 'run_pooled_peak_calling')) {
-        ch_pooled_keyed = ch_grouped_replicates.map { group_meta, replicate_meta, replicate_bams, replicate_peaks ->
+        ch_pooled_keyed = ch_grouped_replicates.map {
+            group_meta, replicate_meta, replicate_bams, replicate_peaks ->
             tuple(group_meta.control_id, group_meta, replicate_meta, replicate_bams)
         }
 
         ch_pooled_inputs = ch_pooled_keyed
             .combine(ch_control_files, by: 0)
-            .map { control_id, group_meta, replicate_meta, replicate_bams, control_meta, control_bam, control_bedgraph ->
+            .map {
+                control_id, group_meta, replicate_meta, replicate_bams,
+                control_meta, control_bam, control_bedgraph ->
                 tuple(group_meta, replicate_meta, replicate_bams, control_bam)
             }
 
-        RUN_POOLED_MACS2(ch_pooled_inputs, ch_pooled_scripts)
+        RUN_POOLED_MACS2(ch_pooled_inputs, ch_pooled_scripts, ch_pooled_publish)
 
-        // The legacy IDR wrapper accepts exactly two replicate peak files.
         if (parseBoolean(params.run_idr, true, 'run_idr')) {
             ch_idr_groups = ch_grouped_replicates
                 .filter { group_meta, replicate_meta, replicate_bams, replicate_peaks ->
@@ -647,22 +1155,28 @@ workflow {
                     tuple(group_meta, replicate_peaks, pooled_peak)
                 }
 
-            RUN_IDR(ch_idr_inputs, ch_pooled_scripts)
+            RUN_IDR(ch_idr_inputs, ch_pooled_scripts, ch_idr_publish)
         }
     }
 
-    // 4. collect() creates the intentional all-samples barrier required by the
-    // current root-level QC and result-organisation scripts.
     if (parseBoolean(params.run_postprocessing, true, 'run_postprocessing')) {
-        ch_all_sample_dirs = RUN_CONTROL.out.sample_dir
+        ch_all_samples = RUN_CONTROL.out.sample_dir
             .mix(RUN_SAMPLE_WITH_CONTROL.out.sample_dir)
-            .map { meta, sample_dir -> sample_dir }
             .collect()
+            .map { sampleRows ->
+                def orderedRows = sampleRows.sort { left, right -> left[0].id <=> right[0].id }
+                tuple(
+                    orderedRows.collect { row -> row[0] },
+                    orderedRows.collect { row -> row[1] }
+                )
+            }
 
         RUN_POST_PROCESSING(
-            ch_all_sample_dirs,
+            ch_all_samples,
             ch_post_scripts,
-            ch_qc_scripts
+            ch_common_scripts,
+            ch_qc_scripts,
+            ch_run_output
         )
     }
 }

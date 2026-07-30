@@ -1,32 +1,58 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-raw_fastq1=$1
-raw_fastq2=$2
-out_dir=$3
-sample_name=$4
-skip_trimmed=$5
-no_spikein=$6
-ctrl_bedgraph=$7
-ctrl_bam=$8
+usage() {
+    cat >&2 <<'USAGE'
+Usage: run_peak_calling.sh --script-dir DIR --peak-caller macs2|seacr \
+  --sample-bam FILE --sample-bedgraph FILE --output-peak FILE \
+  [--output-sorted-peak FILE --output-summary FILE --control-bam FILE \
+   --control-bedgraph FILE --is-tf BOOL --genome-size VALUE]
+USAGE
+}
 
-cd $out_dir
-script_dir="/home/yup1/dev/cut_n_tag/cut_tag_pipeline_v1"
-
-alignment_folder=${out_dir}/alignment/bam
-ref="/media/Data03/public_data/Genome/bowtie2_idx/GRCh38_no_alt_analysis_set_GCA_000001405.15.fasta"
-
-bed_folder=${out_dir}/alignment/bed
-genome=hg38
-peak_folder=${out_dir}/peak_calling/SEACR
-sample_bedgraph=$( ls ${bed_folder}/*_bowtie2_fragments_normalized.bedgraph | head -1 )
-
-#bash $script_dir/run_seacr.sh $sample_bedgraph "$peak_folder/${sample_name}_$genome" $ctrl_bedgraph
-
-#run ROSE2
-peak_folder=${out_dir}/peak_calling/ROSE2
-SEACR_peaks=$( ls ${out_dir}/peak_calling/SEACR/*_ctrl.peak.stringent.bed )
-bam=$( ls $alignment_folder/* | grep qualityScore | grep "_rmDup" | grep "_sorted.bam$")
-for peak in $SEACR_peaks;do
-echo $bam $peak $peak_folder
-  bash $script_dir/run_rose2.sh $bam $peak $peak_folder
+script_dir=''; peak_caller=''; sample_bam=''; sample_bedgraph=''; output_peak=''
+output_sorted_peak=''; output_summary=''; control_bam=''; control_bedgraph=''
+is_tf='false'; genome_size='hs'
+while (( $# > 0 )); do
+    case "$1" in
+        --script-dir) script_dir=${2:-}; shift 2 ;;
+        --peak-caller) peak_caller=${2:-}; shift 2 ;;
+        --sample-bam) sample_bam=${2:-}; shift 2 ;;
+        --sample-bedgraph) sample_bedgraph=${2:-}; shift 2 ;;
+        --output-peak) output_peak=${2:-}; shift 2 ;;
+        --output-sorted-peak) output_sorted_peak=${2:-}; shift 2 ;;
+        --output-summary) output_summary=${2:-}; shift 2 ;;
+        --control-bam) control_bam=${2:-}; shift 2 ;;
+        --control-bedgraph) control_bedgraph=${2:-}; shift 2 ;;
+        --is-tf) is_tf=${2:-}; shift 2 ;;
+        --genome-size) genome_size=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
 done
+
+[[ -n "${script_dir}" && -n "${peak_caller}" && -n "${output_peak}" ]] || { usage; exit 2; }
+case "${peak_caller,,}" in
+    macs2)
+        [[ -n "${sample_bam}" && -n "${output_sorted_peak}" && -n "${output_summary}" ]] || {
+            echo 'MACS2 requires sample BAM, sorted peak, and summary outputs' >&2
+            exit 2
+        }
+        bash "${script_dir}/run_macs2.sh" \
+            --sample-bam "${sample_bam}" \
+            --output-peak "${output_peak}" \
+            --output-sorted-peak "${output_sorted_peak}" \
+            --output-summary "${output_summary}" \
+            --control-bam "${control_bam}" \
+            --is-tf "${is_tf}" \
+            --genome-size "${genome_size}"
+        ;;
+    seacr)
+        [[ -n "${sample_bedgraph}" ]] || { echo 'SEACR requires sample bedGraph' >&2; exit 2; }
+        bash "${script_dir}/run_seacr.sh" \
+            --sample-bedgraph "${sample_bedgraph}" \
+            --output-peak "${output_peak}" \
+            --control-bedgraph "${control_bedgraph}"
+        ;;
+    *) echo "Unsupported peak caller: ${peak_caller}" >&2; exit 2 ;;
+esac

@@ -1,26 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 4 )); then
-    echo "Usage: run_idr.sh REP1_PEAK REP2_PEAK POOLED_PEAK OUTPUT_DIR" >&2
-    exit 2
-fi
+usage() {
+    cat >&2 <<'USAGE'
+Usage: run_idr.sh --replicate-peak FILE --replicate-peak FILE \
+  --pooled-peak FILE --output-peak FILE --output-summary FILE --threshold VALUE
+USAGE
+}
 
-rep1_peak=$1
-rep2_peak=$2
-pooled_peak=$3
-output_dir=$4
-idr_threshold=0.05
+replicate_peaks=(); pooled_peak=''; output_peak=''; output_summary=''; threshold=''
+while (( $# > 0 )); do
+    case "$1" in
+        --replicate-peak) replicate_peaks+=("${2:-}"); shift 2 ;;
+        --pooled-peak) pooled_peak=${2:-}; shift 2 ;;
+        --output-peak) output_peak=${2:-}; shift 2 ;;
+        --output-summary) output_summary=${2:-}; shift 2 ;;
+        --threshold) threshold=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
-mkdir -p "${output_dir}"
-pooled_name=$(basename "${pooled_peak}" .narrowPeak)
-peak1_tmp="${output_dir}/$(basename "${rep1_peak}").sorted.tmp"
-peak2_tmp="${output_dir}/$(basename "${rep2_peak}").sorted.tmp"
-output_peak="${output_dir}/${pooled_name}.idr.narrowPeak"
+(( ${#replicate_peaks[@]} == 2 )) || { echo 'IDR requires exactly two replicate peaks' >&2; exit 2; }
+for required in pooled_peak output_peak output_summary threshold; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+for peak in "${replicate_peaks[@]}" "${pooled_peak}"; do
+    [[ -s "${peak}" ]] || { echo "Peak file not found: ${peak}" >&2; exit 1; }
+done
 
-trap 'rm -f "${peak1_tmp}" "${peak2_tmp}"' EXIT
-sort -k8,8nr "${rep1_peak}" > "${peak1_tmp}"
-sort -k8,8nr "${rep2_peak}" > "${peak2_tmp}"
+mkdir -p "$(dirname "${output_peak}")" "$(dirname "${output_summary}")"
+tmp_dir=$(mktemp -d "$(dirname "${output_peak}")/.idr.XXXXXX")
+trap 'rm -rf "${tmp_dir}"' EXIT
+peak1_tmp="${tmp_dir}/replicate1.narrowPeak"
+peak2_tmp="${tmp_dir}/replicate2.narrowPeak"
+sort -k8,8nr "${replicate_peaks[0]}" > "${peak1_tmp}"
+sort -k8,8nr "${replicate_peaks[1]}" > "${peak2_tmp}"
 
 idr \
     --samples "${peak1_tmp}" "${peak2_tmp}" \
@@ -28,8 +43,8 @@ idr \
     --input-file-type narrowPeak \
     --output-file "${output_peak}" \
     --rank signal.value \
-    --soft-idr-threshold "${idr_threshold}" \
+    --soft-idr-threshold "${threshold}" \
     --plot \
     --use-best-multisummit-IDR \
     --use-nonoverlapping-peaks \
-    2> "${output_dir}/${pooled_name}_IDR_summary.txt"
+    2> "${output_summary}"

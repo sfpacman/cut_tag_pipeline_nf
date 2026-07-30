@@ -1,202 +1,253 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 12 )); then
-    echo "Usage: run_cut_tag.sh FASTQ1 FASTQ2 OUT_DIR SAMPLE SCRIPT_DIR REF_DIR SKIP_TRIMMED NO_ROSE2 NO_SPIKEIN PEAK_CALLER CTRL_BEDGRAPH CTRL_BAM [IS_TF]" >&2
-    exit 2
-fi
-
-raw_fastq1=$(realpath "$1")
-raw_fastq2=$(realpath "$2")
-out_dir=$(realpath -m "$3")
-sample_name=$4
-script_dir=$(realpath "$5")
-ref_dir=$(realpath "$6")
-skip_trimmed=$7
-no_rose2=$8
-no_spikein=$9
-peak_caller=${10}
-ctrl_bedgraph=${11}
-ctrl_bam=${12}
-is_tf=${13:-false}
-
-if [[ -n "${ctrl_bedgraph}" && "${ctrl_bedgraph}" != 'false' ]]; then
-    ctrl_bedgraph=$(realpath "${ctrl_bedgraph}")
-fi
-if [[ -n "${ctrl_bam}" && "${ctrl_bam}" != 'false' ]]; then
-    ctrl_bam=$(realpath "${ctrl_bam}")
-fi
-
-is_true() {
-    case "${1,,}" in
-        true|yes|y|1) return 0 ;;
-        false|no|n|0|'') return 1 ;;
-        *) echo "Expected a boolean value, received '$1'" >&2; exit 2 ;;
-    esac
+usage() {
+    cat >&2 <<'USAGE'
+Usage: run_cut_tag.sh \
+  --fastq1 FILE --fastq2 FILE --output-root DIR --sample ID \
+  --script-dir DIR --common-dir DIR --contract FILE \
+  --skip-trimmed BOOL --run-rose2 BOOL --spikein BOOL \
+  --peak-caller macs2|seacr --control-bedgraph FILE_OR_EMPTY \
+  --control-bam FILE_OR_EMPTY --is-tf BOOL
+USAGE
 }
 
-mkdir -p \
-    "${out_dir}/fastqc" \
-    "${out_dir}/alignment/bam/bowtie2_summary" \
-    "${out_dir}/peak_calling"
+fastq1=''
+fastq2=''
+output_root=''
+sample=''
+script_dir=''
+common_dir=''
+contract=''
+skip_trimmed='false'
+run_rose2='false'
+spikein='false'
+peak_caller=''
+control_bedgraph=''
+control_bam=''
+is_tf='false'
 
-# FASTQ QC
-bash "${script_dir}/run_fastqc.sh" "${out_dir}/fastqc" "${raw_fastq1}"
-bash "${script_dir}/run_fastqc.sh" "${out_dir}/fastqc" "${raw_fastq2}"
+while (( $# > 0 )); do
+    case "$1" in
+        --fastq1) fastq1=${2:-}; shift 2 ;;
+        --fastq2) fastq2=${2:-}; shift 2 ;;
+        --output-root) output_root=${2:-}; shift 2 ;;
+        --sample) sample=${2:-}; shift 2 ;;
+        --script-dir) script_dir=${2:-}; shift 2 ;;
+        --common-dir) common_dir=${2:-}; shift 2 ;;
+        --contract) contract=${2:-}; shift 2 ;;
+        --skip-trimmed) skip_trimmed=${2:-}; shift 2 ;;
+        --run-rose2) run_rose2=${2:-}; shift 2 ;;
+        --spikein) spikein=${2:-}; shift 2 ;;
+        --peak-caller) peak_caller=${2:-}; shift 2 ;;
+        --control-bedgraph) control_bedgraph=${2:-}; shift 2 ;;
+        --control-bam) control_bam=${2:-}; shift 2 ;;
+        --is-tf) is_tf=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf "Unknown argument: %s\n" "$1" >&2; usage; exit 2 ;;
+    esac
+done
 
-# Adapter trimming
-adapters="${ref_dir}/trimmomatic/adapters/NEBNext-PE.fa"
-if is_true "${skip_trimmed}"; then
-    fastq1=${raw_fastq1}
-    fastq2=${raw_fastq2}
+for required in fastq1 fastq2 output_root sample script_dir common_dir contract peak_caller; do
+    [[ -n "${!required}" ]] || {
+        printf "Missing required option: %s\n" "${required}" >&2
+        usage
+        exit 2
+    }
+done
+
+[[ -s "${fastq1}" && -s "${fastq2}" ]] || {
+    printf 'FASTQ input is missing or empty for %s\n' "${sample}" >&2
+    exit 1
+}
+[[ -d "${script_dir}" && -d "${common_dir}" ]] || {
+    printf 'Script directory is missing\n' >&2
+    exit 1
+}
+
+# shellcheck source=../common/output_contract.sh
+source "${common_dir}/output_contract.sh"
+
+mkdir -p "${output_root}"
+contract_sample=$(contract_require "${contract}" 'sample.id')
+[[ "${contract_sample}" == "${sample}" ]] || {
+    printf "Contract sample '%s' does not match requested sample '%s'\n" \
+        "${contract_sample}" "${sample}" >&2
+    exit 1
+}
+
+threads=$(contract_require "${contract}" 'runtime.threads')
+min_mapq=$(contract_require "${contract}" 'runtime.min_mapq')
+effective_genome_size=$(contract_require "${contract}" 'runtime.effective_genome_size')
+macs2_genome_size=$(contract_require "${contract}" 'runtime.macs2_genome_size')
+rose2_genome=$(contract_require "${contract}" 'runtime.rose2_genome')
+
+adapters=$(contract_require "${contract}" 'reference.adapters')
+bowtie2_index=$(contract_require "${contract}" 'reference.bowtie2_index')
+target_bed=$(contract_require "${contract}" 'reference.target_bed')
+chrom_sizes=$(contract_require "${contract}" 'reference.chrom_sizes')
+spikein_index=$(contract_require "${contract}" 'reference.spikein_index')
+
+fastqc_r1=$(contract_output_path "${contract}" "${output_root}" 'file.fastqc_r1')
+fastqc_r2=$(contract_output_path "${contract}" "${output_root}" 'file.fastqc_r2')
+trimmed_r1_paired=$(contract_output_path "${contract}" "${output_root}" 'file.trimmed_r1_paired')
+trimmed_r1_unpaired=$(contract_output_path "${contract}" "${output_root}" 'file.trimmed_r1_unpaired')
+trimmed_r2_paired=$(contract_output_path "${contract}" "${output_root}" 'file.trimmed_r2_paired')
+trimmed_r2_unpaired=$(contract_output_path "${contract}" "${output_root}" 'file.trimmed_r2_unpaired')
+raw_bam=$(contract_output_path "${contract}" "${output_root}" 'file.raw_bam')
+sequence_depth=$(contract_output_path "${contract}" "${output_root}" 'file.sequence_depth')
+sorted_bam=$(contract_output_path "${contract}" "${output_root}" 'file.sorted_bam')
+rmdup_bam=$(contract_output_path "${contract}" "${output_root}" 'file.rmdup_bam')
+filtered_bam=$(contract_output_path "${contract}" "${output_root}" 'file.filtered_bam')
+filtered_bai=$(contract_output_path "${contract}" "${output_root}" 'file.filtered_bai')
+name_fixed_bam=$(contract_output_path "${contract}" "${output_root}" 'file.name_fixed_bam')
+cpm_bigwig=$(contract_output_path "${contract}" "${output_root}" 'file.cpm_bigwig')
+scale_factor=$(contract_output_path "${contract}" "${output_root}" 'file.scale_factor')
+aligner_log=$(contract_output_path "${contract}" "${output_root}" 'file.aligner_log')
+duplicate_metrics=$(contract_output_path "${contract}" "${output_root}" 'file.duplicate_metrics')
+bedgraph=$(contract_output_path "${contract}" "${output_root}" 'file.bedgraph')
+macs2_peak=$(contract_output_path "${contract}" "${output_root}" 'file.macs2_peak')
+macs2_sorted_peak=$(contract_output_path "${contract}" "${output_root}" 'file.macs2_sorted_peak')
+macs2_summary=$(contract_output_path "${contract}" "${output_root}" 'file.macs2_summary')
+seacr_control_peak=$(contract_output_path "${contract}" "${output_root}" 'file.seacr_control_peak')
+seacr_no_control_peak=$(contract_output_path "${contract}" "${output_root}" 'file.seacr_no_control_peak')
+spike_bam=$(contract_output_path "${contract}" "${output_root}" 'file.spike_bam')
+spike_sequence_depth=$(contract_output_path "${contract}" "${output_root}" 'file.spike_sequence_depth')
+spike_aligner_log=$(contract_output_path "${contract}" "${output_root}" 'file.spike_aligner_log')
+rose2_relative=$(contract_require "${contract}" 'dir.rose2')
+rose2_dir=$(contract_relative_path "${output_root}" "${rose2_relative}")
+
+for output_file in \
+    "${fastqc_r1}" "${fastqc_r2}" "${raw_bam}" "${sequence_depth}" \
+    "${sorted_bam}" "${rmdup_bam}" "${filtered_bam}" "${filtered_bai}" \
+    "${name_fixed_bam}" "${cpm_bigwig}" "${scale_factor}" "${aligner_log}" \
+    "${duplicate_metrics}" "${bedgraph}"; do
+    contract_ensure_parent "${output_file}"
+done
+
+bash "${script_dir}/run_fastqc.sh" \
+    --fastq "${fastq1}" \
+    --output-html "${fastqc_r1}"
+bash "${script_dir}/run_fastqc.sh" \
+    --fastq "${fastq2}" \
+    --output-html "${fastqc_r2}"
+
+if contract_is_true "${skip_trimmed}"; then
+    analysis_fastq1=${fastq1}
+    analysis_fastq2=${fastq2}
 else
     [[ -s "${adapters}" ]] || {
-        echo "Adapter FASTA not found: ${adapters}" >&2
+        printf 'Adapter FASTA not found: %s\n' "${adapters}" >&2
         exit 1
     }
-    (
-        cd "${out_dir}"
-        bash "${script_dir}/run_trimmomatic.sh" \
-            "${raw_fastq1}" "${raw_fastq2}" "${sample_name}" "${adapters}"
-    )
-    fastq1="${out_dir}/trimmed_reads/${sample_name}_1P.fastq.gz"
-    fastq2="${out_dir}/trimmed_reads/${sample_name}_2P.fastq.gz"
-    [[ -s "${fastq1}" && -s "${fastq2}" ]] || {
-        echo "Trimmomatic did not produce paired FASTQ files for ${sample_name}" >&2
-        exit 1
-    }
+    bash "${script_dir}/run_trimmomatic.sh" \
+        --fastq1 "${fastq1}" \
+        --fastq2 "${fastq2}" \
+        --r1-paired "${trimmed_r1_paired}" \
+        --r1-unpaired "${trimmed_r1_unpaired}" \
+        --r2-paired "${trimmed_r2_paired}" \
+        --r2-unpaired "${trimmed_r2_unpaired}" \
+        --adapters "${adapters}" \
+        --threads "${threads}"
+    analysis_fastq1=${trimmed_r1_paired}
+    analysis_fastq2=${trimmed_r2_paired}
 fi
 
-# Human-genome alignment
-alignment_folder="${out_dir}/alignment/bam"
-ref_prefix="${ref_dir}/bowtie2_idx/GRCh38_no_alt_analysis_set_GCA_000001405.15.fasta"
-target_ref_bed="${ref_dir}/bowtie2_idx/GRCh38_no_alt_chrom.bed"
-[[ -s "${target_ref_bed}" ]] || {
-    echo "Target chromosome BED not found: ${target_ref_bed}" >&2
+[[ -e "${target_bed}" ]] || {
+    printf 'Target chromosome BED not found: %s\n' "${target_bed}" >&2
     exit 1
 }
-
 bash "${script_dir}/align_genome.sh" \
-    "${ref_prefix}" \
-    "${target_ref_bed}" \
-    "${fastq1}" \
-    "${fastq2}" \
-    "${alignment_folder}" \
-    "${sample_name}" \
-    "${alignment_folder}/bowtie2_summary/${sample_name}_bowtie2"
+    --index-prefix "${bowtie2_index}" \
+    --target-bed "${target_bed}" \
+    --fastq1 "${analysis_fastq1}" \
+    --fastq2 "${analysis_fastq2}" \
+    --output-bam "${raw_bam}" \
+    --sequence-depth "${sequence_depth}" \
+    --log "${aligner_log}" \
+    --threads "${threads}"
 
-raw_bam="${alignment_folder}/${sample_name}_hg38_bowtie2.bam"
-[[ -s "${raw_bam}" ]] || {
-    echo "Genome alignment BAM not found: ${raw_bam}" >&2
-    exit 1
-}
-
-# Coordinate sort, duplicate removal, CPM track, and MAPQ/proper-pair filtering
 bash "${script_dir}/run_picard_duplicates.sh" \
-    "${alignment_folder}" "${raw_bam}" "${sample_name}"
-
-picard_sorted_bam="${alignment_folder}/${sample_name}_hg38_bowtie2_sorted.bam"
-rmdup_bam="${alignment_folder}/${sample_name}_hg38_bowtie2_sorted_rmDup.bam"
-[[ -s "${picard_sorted_bam}" && -s "${rmdup_bam}" ]] || {
-    echo "Picard outputs are missing for ${sample_name}" >&2
-    exit 1
-}
+    --input-bam "${raw_bam}" \
+    --sorted-bam "${sorted_bam}" \
+    --rmdup-bam "${rmdup_bam}" \
+    --metrics "${duplicate_metrics}"
 
 bash "${script_dir}/get_CPM.sh" \
-    "${picard_sorted_bam}" \
-    "${alignment_folder}/${sample_name}_hg38_bowtie2_sorted_CPM.bw"
+    --bam "${sorted_bam}" \
+    --output-bigwig "${cpm_bigwig}" \
+    --effective-genome-size "${effective_genome_size}"
 
-bash "${script_dir}/filter_bam.sh" "${rmdup_bam}" "${alignment_folder}"
+bash "${script_dir}/filter_bam.sh" \
+    --input-bam "${rmdup_bam}" \
+    --filtered-bam "${filtered_bam}" \
+    --filtered-bai "${filtered_bai}" \
+    --name-fixed-bam "${name_fixed_bam}" \
+    --min-mapq "${min_mapq}" \
+    --threads "${threads}"
 
-filtered_bam="${alignment_folder}/${sample_name}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam"
-name_fixed_bam="${alignment_folder}/${sample_name}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted_by_name_fixed.bam"
-[[ -s "${filtered_bam}" && -s "${name_fixed_bam}" ]] || {
-    echo "Filtered BAM outputs are missing for ${sample_name}" >&2
-    exit 1
-}
-
-# Spike-in scaling factor
-scale_factor="${alignment_folder}/${sample_name}.scaleFactor"
-if is_true "${no_spikein}"; then
-    printf '1\n' > "${scale_factor}"
-else
-    spike_ref="${ref_dir}/bowtie2_idx/ecoli"
+if contract_is_true "${spikein}"; then
     bash "${script_dir}/scaling_factor/align_spike-in_genome.sh" \
-        "${spike_ref}" \
-        "${fastq1}" \
-        "${fastq2}" \
-        "${alignment_folder}" \
-        "${sample_name}" \
-        "${alignment_folder}/bowtie2_summary/${sample_name}_spike-in_bowtie2"
-
-    spike_depth="${alignment_folder}/${sample_name}_spike-in.seqDepth"
-    sample_depth="${alignment_folder}/${sample_name}_hg38_bowtie2.seqDepth"
-    [[ -s "${spike_depth}" && -s "${sample_depth}" ]] || {
-        echo "Spike-in or sample sequencing-depth file is missing for ${sample_name}" >&2
-        exit 1
-    }
+        --index-prefix "${spikein_index}" \
+        --fastq1 "${analysis_fastq1}" \
+        --fastq2 "${analysis_fastq2}" \
+        --output-bam "${spike_bam}" \
+        --sequence-depth "${spike_sequence_depth}" \
+        --log "${spike_aligner_log}" \
+        --threads "${threads}"
 
     Rscript "${script_dir}/scaling_factor/cal_scaling_factor_cutana.R" \
-        --sample_path "${sample_depth}" \
-        --spike_in_path "${spike_depth}" \
+        --sample_path "${sequence_depth}" \
+        --spike_in_path "${spike_sequence_depth}" \
         --out_path "${scale_factor}"
+else
+    printf '1\n' > "${scale_factor}"
 fi
 
-# BED and normalized bedGraph. BEDPE conversion expects name-grouped reads.
-bed_folder="${out_dir}/alignment/bed"
-mkdir -p "${bed_folder}"
-chrom_sizes="${ref_dir}/hg38.chrom.sizes"
-[[ -s "${chrom_sizes}" ]] || {
-    echo "Chromosome sizes file not found: ${chrom_sizes}" >&2
+[[ -e "${chrom_sizes}" ]] || {
+    printf 'Chromosome sizes file not found: %s\n' "${chrom_sizes}" >&2
     exit 1
 }
-
 bash "${script_dir}/convert_file.sh" \
-    "${name_fixed_bam}" \
-    "${bed_folder}" \
-    "${sample_name}" \
-    "${scale_factor}" \
-    "${chrom_sizes}"
+    --bam "${name_fixed_bam}" \
+    --output-bedgraph "${bedgraph}" \
+    --scale-factor-file "${scale_factor}" \
+    --chrom-sizes "${chrom_sizes}"
 
-sample_bedgraph="${bed_folder}/${sample_name}_hg38_bowtie2_fragments_normalized.bedgraph"
-[[ -e "${sample_bedgraph}" ]] || {
-    echo "Normalized bedGraph not found: ${sample_bedgraph}" >&2
-    exit 1
-}
-
-# Peak calling
 case "${peak_caller,,}" in
-    seacr)
-        peak_folder="${out_dir}/peak_calling/SEACR"
-        mkdir -p "${peak_folder}"
-        bash "${script_dir}/run_seacr.sh" \
-            "${sample_bedgraph}" \
-            "${peak_folder}/${sample_name}_hg38" \
-            "${ctrl_bedgraph}"
-        ;;
     macs2)
-        peak_folder="${out_dir}/peak_calling/macs2"
-        mkdir -p "${peak_folder}"
         bash "${script_dir}/run_macs2.sh" \
-            "${filtered_bam}" \
-            "${peak_folder}/${sample_name}_hg38" \
-            "${ctrl_bam}" \
-            "${is_tf}"
+            --sample-bam "${filtered_bam}" \
+            --output-peak "${macs2_peak}" \
+            --output-sorted-peak "${macs2_sorted_peak}" \
+            --output-summary "${macs2_summary}" \
+            --control-bam "${control_bam}" \
+            --is-tf "${is_tf}" \
+            --genome-size "${macs2_genome_size}"
+        ;;
+    seacr)
+        if [[ -n "${control_bedgraph}" ]]; then
+            seacr_output=${seacr_control_peak}
+        else
+            seacr_output=${seacr_no_control_peak}
+        fi
+        bash "${script_dir}/run_seacr.sh" \
+            --sample-bedgraph "${bedgraph}" \
+            --output-peak "${seacr_output}" \
+            --control-bedgraph "${control_bedgraph}"
         ;;
     *)
-        echo "peak_caller must be 'macs2' or 'seacr'; received '${peak_caller}'" >&2
+        printf "peak-caller must be 'macs2' or 'seacr'; received '%s'\n" \
+            "${peak_caller}" >&2
         exit 2
         ;;
 esac
 
-# ROSE2 is optional and only consumes SEACR peaks in the legacy implementation.
-if ! is_true "${no_rose2}" && [[ "${peak_caller,,}" == 'seacr' ]]; then
-    rose2_folder="${out_dir}/peak_calling/ROSE2"
-    mkdir -p "${rose2_folder}"
-    shopt -s nullglob
-    seacr_peaks=("${out_dir}"/peak_calling/SEACR/*.stringent.bed)
-    for peak in "${seacr_peaks[@]}"; do
-        bash "${script_dir}/run_rose2.sh" \
-            "${filtered_bam}" "${peak}" "${rose2_folder}"
-    done
+if contract_is_true "${run_rose2}" && [[ "${peak_caller,,}" == 'seacr' ]]; then
+    mkdir -p "${rose2_dir}"
+    bash "${script_dir}/run_rose2.sh" \
+        --bam "${filtered_bam}" \
+        --peak "${seacr_output}" \
+        --output-dir "${rose2_dir}" \
+        --genome "${rose2_genome}"
 fi

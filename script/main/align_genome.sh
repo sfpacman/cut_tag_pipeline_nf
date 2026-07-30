@@ -1,33 +1,54 @@
 #!/usr/bin/env bash
-set -e
-set -u
-ref=$1
-target_ref_bed=$2
-fastq_1=$3
-fastq_2=$4
-out_dir=$5
-sample_name=$6
-out_summary=$7
+set -euo pipefail
 
-#out_dir=${projPath}/alignment/bam
-cores=2
-genome=hg38
-out=${sample_name}_${genome}_bowtie2
+usage() {
+    cat >&2 <<'USAGE'
+Usage: align_genome.sh --index-prefix PREFIX --target-bed FILE \
+  --fastq1 FILE --fastq2 FILE --output-bam FILE \
+  --sequence-depth FILE --log FILE [--threads N]
+USAGE
+}
 
-#source "/home/yup1/miniconda3/etc/profile.d/conda.sh"
-#conda activate encode-chip-seq-pipeline
+index_prefix=''; target_bed=''; fastq1=''; fastq2=''; output_bam=''
+sequence_depth=''; log_file=''; threads=1
+while (( $# > 0 )); do
+    case "$1" in
+        --index-prefix) index_prefix=${2:-}; shift 2 ;;
+        --target-bed) target_bed=${2:-}; shift 2 ;;
+        --fastq1) fastq1=${2:-}; shift 2 ;;
+        --fastq2) fastq2=${2:-}; shift 2 ;;
+        --output-bam) output_bam=${2:-}; shift 2 ;;
+        --sequence-depth) sequence_depth=${2:-}; shift 2 ;;
+        --log) log_file=${2:-}; shift 2 ;;
+        --threads) threads=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
+for required in index_prefix target_bed fastq1 fastq2 output_bam sequence_depth log_file; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ "${threads}" =~ ^[1-9][0-9]*$ ]] || { echo 'threads must be a positive integer' >&2; exit 2; }
+[[ -s "${fastq1}" && -s "${fastq2}" && -e "${target_bed}" ]] || {
+    echo 'Alignment FASTQ or target BED input is missing' >&2
+    exit 1
+}
 
-#bowtie2 --mm -p $core --local --very-sensitive-local --no-unal --no-mixed --no-discordant --phred33 -I 10 -X 700  \
-#-x $ref -1 $fastq_1 -2 $fastq_2 2> ${out_summary}.log | samtools view -1  -F 0x04 -b -S /dev/stdin  > $out_dir/${out}.bam  
+mkdir -p "$(dirname "${output_bam}")" "$(dirname "${sequence_depth}")" "$(dirname "${log_file}")"
+tmp_bam=$(mktemp "$(dirname "${output_bam}")/.target-filter.XXXXXX.bam")
+trap 'rm -f "${tmp_bam}"' EXIT
 
-bowtie2  --mm -p $cores --end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700 \
- -x $ref -1 $fastq_1 -2 $fastq_2 2> ${out_summary}.log | samtools view -1  -F 0x04 -b -S /dev/stdin  > $out_dir/${out}.bam
+bowtie2 --mm -p "${threads}" --end-to-end --very-sensitive \
+    --no-mixed --no-discordant --phred33 -I 10 -X 700 \
+    -x "${index_prefix}" -1 "${fastq1}" -2 "${fastq2}" 2> "${log_file}" \
+    | samtools view -1 -F 0x04 -b -S /dev/stdin > "${output_bam}"
 
-samtools view -L $target_ref_bed -o $out_dir/$$.out.bam $out_dir/${out}.bam
+samtools view -L "${target_bed}" -o "${tmp_bam}" "${output_bam}"
+mv "${tmp_bam}" "${output_bam}"
 
-mv $out_dir/$$.out.bam $out_dir/${out}.bam
-
-seqDepth=$( samtools view -F 0x04 $out_dir/${out}.bam | cut -f 1 | sort | uniq | wc -l )
-
-echo $seqDepth > $out_dir/${out}.seqDepth
+samtools view -F 0x04 "${output_bam}" \
+    | cut -f 1 \
+    | sort -u \
+    | wc -l \
+    | awk '{print $1}' > "${sequence_depth}"

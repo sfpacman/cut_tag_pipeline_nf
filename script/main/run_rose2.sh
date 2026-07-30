@@ -1,42 +1,50 @@
-#!/bin/bash
-set -e
-set -u
+#!/usr/bin/env bash
+set -euo pipefail
 
-bam=$1
-Peak=$2
-#ctrl_bam=$3
-out_path=$3
+usage() {
+    echo 'Usage: run_rose2.sh --bam FILE --peak FILE --output-dir DIR --genome ID' >&2
+}
 
-#convert seacr bed file to gff
-# .gff must have the following columns:
-# 1: chromosome (chr#)
-# 2: unique ID for each constituent enhancer region
-# 4: start of constituent
-# 5: end of constituent
-# 7: strand (+,-,.)
-# 9: unique ID for each constituent enhancer region
-# SEACR spec: 
-# https://github.com/FredHutch/SEACR
-#echo $out_path
-mkdir -p $out_path
-out_gff_name=$(basename $Peak)
-gff=$out_path/${out_gff_name}.gff
-touch $gff
-r=$((1 + $RANDOM % 10))
-awk -v OFS='\t' '{print $1,$6,"SEACR_Peak",$2,$3,$4,".",$6}'  $Peak >  $gff
-sed -i '/^chr[[:alnum:]]\+_[^\s]\+\s/d;s/:/_/g;s/-/_/g;/^chrM/d' $gff
-#head -10 $gff
+bam=''; peak=''; output_dir=''; genome=''
+while (( $# > 0 )); do
+    case "$1" in
+        --bam) bam=${2:-}; shift 2 ;;
+        --peak) peak=${2:-}; shift 2 ;;
+        --output-dir) output_dir=${2:-}; shift 2 ;;
+        --genome) genome=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
-#rose2 -g HG38 -i $gff -c $ctrl_bam -r $bam -o $out_path  -s 12500 -t 2500
-#promblem with ROSE2 from conda repo - local install 
-PYTHONPATH=/home/yup1/dev/bin/rose2/ROSE/lib:$PYTHONPATH
-export PYTHONPATH
-export PATH=/home/yup1/dev/bin/rose2/ROSE/bin:$PATH
-rose2=/home/yup1/dev/bin/rose2/ROSE/bin/ROSE_main.py
-rose2_map_gene=/home/yup1/dev/bin/rose2/ROSE/bin/ROSE_geneMapper.py
+for required in bam peak output_dir genome; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ -s "${bam}" && -s "${peak}" ]] || { echo 'ROSE2 input is missing or empty' >&2; exit 1; }
 
-python $rose2 -g HG38 -i $gff  -r $bam -o $out_path  -s 12500 -t 2500
-#rank_table=$( ls $out_path/*_SuperEnhancers.table.txt ) 
-rank_table=$( ls $out_path/*_AllStitched.table.txt)
-[ -e $rank_table ] && python $rose2_map_gene -g HG38 -i $rank_table
-#rm $$.rank.txt
+rose_main=${ROSE2_MAIN:-}
+rose_mapper=${ROSE2_GENE_MAPPER:-}
+if [[ -z "${rose_main}" ]]; then
+    rose_main=$(command -v ROSE_main.py || true)
+fi
+if [[ -z "${rose_mapper}" ]]; then
+    rose_mapper=$(command -v ROSE_geneMapper.py || true)
+fi
+[[ -n "${rose_main}" ]] || {
+    echo 'ROSE_main.py was not found; set ROSE2_MAIN or add it to PATH' >&2
+    exit 1
+}
+
+mkdir -p "${output_dir}"
+gff="${output_dir}/$(basename "${peak}").gff"
+awk -v OFS='\t' '{print $1,$6,"SEACR_Peak",$2,$3,$4,".",$6}' "${peak}" > "${gff}"
+sed -i '/^chr[[:alnum:]]\+_[^[:space:]]\+[[:space:]]/d;s/:/_/g;s/-/_/g;/^chrM/d' "${gff}"
+
+python "${rose_main}" -g "${genome}" -i "${gff}" -r "${bam}" -o "${output_dir}" -s 12500 -t 2500
+
+if [[ -n "${rose_mapper}" ]]; then
+    mapfile -t rank_tables < <(find "${output_dir}" -maxdepth 1 -type f -name '*_AllStitched.table.txt' -print | sort)
+    for rank_table in "${rank_tables[@]}"; do
+        python "${rose_mapper}" -g "${genome}" -i "${rank_table}"
+    done
+fi

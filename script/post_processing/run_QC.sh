@@ -1,72 +1,102 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 2 )); then
-    echo "Usage: run_QC.sh QC_SCRIPT_DIR ROOT_RESULT_DIR" >&2
-    exit 2
-fi
+usage() {
+    cat >&2 <<'USAGE'
+Usage: run_QC.sh --qc-script-dir DIR --common-dir DIR \
+  --root-result-dir DIR --contract-name FILE
+USAGE
+}
 
-qc_script_dir=$1
-root_result_folder=$2
+qc_script_dir=''; common_dir=''; root_result_dir=''; contract_name=''
+while (( $# > 0 )); do
+    case "$1" in
+        --qc-script-dir) qc_script_dir=${2:-}; shift 2 ;;
+        --common-dir) common_dir=${2:-}; shift 2 ;;
+        --root-result-dir) root_result_dir=${2:-}; shift 2 ;;
+        --contract-name) contract_name=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
+
+for required in qc_script_dir common_dir root_result_dir contract_name; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ -d "${qc_script_dir}" && -d "${root_result_dir}" ]] || {
+    echo 'QC script directory or sample-results directory is missing' >&2
+    exit 1
+}
+# shellcheck source=../common/output_contract.sh
+source "${common_dir}/output_contract.sh"
+
 shopt -s nullglob
+mapfile -t sample_dirs < <(find "${root_result_dir}" -mindepth 1 -maxdepth 1 -type d -print | sort)
+for sample_dir in "${sample_dirs[@]}"; do
+    contract="${sample_dir}/${contract_name}"
+    [[ -s "${contract}" ]] || {
+        echo "Output contract not found for ${sample_dir}: ${contract}" >&2
+        exit 1
+    }
 
-sample_folders=("${root_result_folder}"/*/)
-for folder in "${sample_folders[@]}"; do
-    sample=$(basename "${folder}")
-    [[ "${sample}" == final_result* || "${sample}" == multiqc_data ]] && continue
+    sample=$(contract_require "${contract}" 'sample.id')
+    role=$(contract_require "${contract}" 'sample.role')
+    peak_caller=$(contract_require "${contract}" 'sample.peak_caller')
+    raw_bam=$(contract_output_path "${contract}" "${sample_dir}" 'file.raw_bam')
+    filtered_bam=$(contract_output_path "${contract}" "${sample_dir}" 'file.filtered_bam')
+    duplicate_metrics=$(contract_output_path "${contract}" "${sample_dir}" 'file.duplicate_metrics')
+    aligner_log=$(contract_output_path "${contract}" "${sample_dir}" 'file.aligner_log')
+    scale_factor=$(contract_output_path "${contract}" "${sample_dir}" 'file.scale_factor')
+    fragment_length=$(contract_output_path "${contract}" "${sample_dir}" 'file.fragment_length')
+    qc_summary=$(contract_output_path "${contract}" "${sample_dir}" 'file.qc_summary')
+    no_peak_frip=$(contract_output_path "${contract}" "${sample_dir}" 'file.no_peak_frip')
 
-    raw_bams=("${folder}"/alignment/bam/*_hg38_bowtie2.bam)
-    filtered_bams=("${folder}"/alignment/bam/*_qualityScore_2_sorted.bam)
-    picard_logs=("${folder}"/alignment/bam/picard_summary/*_picard_rmDup.txt)
-    bowtie_logs=("${folder}"/alignment/bam/bowtie2_summary/*_bowtie2.log)
-    scale_factors=("${folder}"/alignment/bam/*.scaleFactor)
+    for required_file in "${raw_bam}" "${filtered_bam}" "${duplicate_metrics}" "${aligner_log}" "${scale_factor}"; do
+        [[ -s "${required_file}" ]] || {
+            echo "Required QC input is missing for ${sample}: ${required_file}" >&2
+            exit 1
+        }
+    done
 
-    if (( ${#raw_bams[@]} == 0 || ${#filtered_bams[@]} == 0 || ${#picard_logs[@]} == 0 || ${#bowtie_logs[@]} == 0 || ${#scale_factors[@]} == 0 )); then
-        echo "Skipping QC for ${sample}: one or more required alignment outputs are missing" >&2
-        continue
-    fi
+    contract_ensure_parent "${fragment_length}"
+    bash "${qc_script_dir}/get_fragmentLen.sh" "${raw_bam}" "${fragment_length}"
 
-    raw_bam=${raw_bams[0]}
-    filtered_bam=${filtered_bams[0]}
-    fragment_file="${folder}/alignment/bam/${sample}_fragmentLen.txt"
-    bash "${qc_script_dir}/get_fragmentLen.sh" "${raw_bam}" "${fragment_file}"
+    case "${peak_caller}" in
+        macs2)
+            peak=$(contract_output_path "${contract}" "${sample_dir}" 'file.macs2_peak')
+            ;;
+        seacr)
+            if [[ "${role}" == 'control' ]]; then
+                peak=$(contract_output_path "${contract}" "${sample_dir}" 'file.seacr_no_control_peak')
+            else
+                peak=$(contract_output_path "${contract}" "${sample_dir}" 'file.seacr_control_peak')
+            fi
+            ;;
+        *)
+            echo "Unsupported peak caller in ${contract}: ${peak_caller}" >&2
+            exit 1
+            ;;
+    esac
 
-    mkdir -p "${folder}/QC_summary"
-    output_file="${folder}/QC_summary/${sample}_qc_summary.csv"
-
-    peak_files=(
-        "${folder}"/peak_calling/macs2/*_peaks.narrowPeak
-        "${folder}"/peak_calling/SEACR/*.stringent.bed
-    )
-
-    frip_files=()
-    for peak in "${peak_files[@]}"; do
-        [[ -s "${peak}" ]] || continue
+    if [[ -s "${peak}" ]]; then
         frip_file="${peak}.frip"
         Rscript "${qc_script_dir}/cal_frip.R" \
             --bam "${filtered_bam}" \
             --peak "${peak}" \
             --out "${frip_file}"
-        frip_files+=("${frip_file}")
-    done
-
-    # The legacy summary is one row per sample, so use the first deterministic
-    # peak set. Per-peak FRiP files remain available in peak_calling/.
-    if (( ${#frip_files[@]} == 0 )); then
-        frip_file="${folder}/QC_summary/${sample}.no_peak.frip"
-        printf '0\n' > "${frip_file}"
     else
-        IFS=$'\n' frip_files=($(printf '%s\n' "${frip_files[@]}" | sort))
-        unset IFS
-        frip_file=${frip_files[0]}
+        frip_file=${no_peak_frip}
+        contract_ensure_parent "${frip_file}"
+        printf '0\n' > "${frip_file}"
     fi
 
+    contract_ensure_parent "${qc_summary}"
     Rscript "${qc_script_dir}/parse_QC_summary.R" \
         --frip_path "${frip_file}" \
-        --scale_factor "${scale_factors[0]}" \
-        --fragmentLen_list_path "${fragment_file}" \
-        --picard_log_path "${picard_logs[0]}" \
-        --bowtie2_log_path "${bowtie_logs[0]}" \
+        --scale_factor "${scale_factor}" \
+        --fragmentLen_list_path "${fragment_length}" \
+        --picard_log_path "${duplicate_metrics}" \
+        --bowtie2_log_path "${aligner_log}" \
         --sample "${sample}" \
-        --output_file "${output_file}"
+        --output_file "${qc_summary}"
 done

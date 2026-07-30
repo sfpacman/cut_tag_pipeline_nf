@@ -1,29 +1,47 @@
 #!/usr/bin/env bash
-set -e
-set -u
+set -euo pipefail
 
-bam=$1
-out_dir=$2
-genome="hg38"
-out_sam_name=${3}_${genome}
-scale_factor_file=$4
-chrom_size=$5
+usage() {
+    echo 'Usage: convert_file.sh --bam FILE --output-bedgraph FILE --scale-factor-file FILE --chrom-sizes FILE' >&2
+}
 
-echo "converting $(basename $bam) to $out_sam_name"
-[ -e $out_dir ] || mkdir -p $out_dir
-## Convert into bed file format
-bedtools bamtobed -i $bam -bedpe > $out_dir/${out_sam_name}_bowtie2.bed
+bam=''; output_bedgraph=''; scale_factor_file=''; chrom_sizes=''
+while (( $# > 0 )); do
+    case "$1" in
+        --bam) bam=${2:-}; shift 2 ;;
+        --output-bedgraph) output_bedgraph=${2:-}; shift 2 ;;
+        --scale-factor-file) scale_factor_file=${2:-}; shift 2 ;;
+        --chrom-sizes) chrom_sizes=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
 
-## Keep the read pairs that are on the same chromosome and fragment length less than 1000bp.
-awk -F " " '$1==$4 && $6-$2 < 1000 {print $0}' $out_dir/${out_sam_name}_bowtie2.bed > $out_dir/${out_sam_name}_bowtie2_clean.bed
+for required in bam output_bedgraph scale_factor_file chrom_sizes; do
+    [[ -n "${!required}" ]] || { echo "Missing ${required}" >&2; usage; exit 2; }
+done
+[[ -s "${bam}" && -s "${scale_factor_file}" && -e "${chrom_sizes}" ]] || {
+    echo 'BED conversion input is missing or empty' >&2
+    exit 1
+}
 
-## Only extract the fragment related columns
-awk -F " " 'BEGIN{OFS="\t"}{print $1,$2,$6}' $out_dir/${out_sam_name}_bowtie2_clean.bed | sort -k1,1 -k2,2n -k3,3n  > $out_dir/${out_sam_name}_bowtie2_fragments.bed
-mv $out_dir/${out_sam_name}_bowtie2_clean.bed $out_dir/${out_sam_name}_bowtie2.bed
-# rm $out_dir/${out_sam_name}_bowtie2_clean.bed
-## convert bedgraph
-[ -e $scale_factor_file ] &&  scale_factor=$(cat $scale_factor_file | sed 's/\s//g') || scale_factor=1
-echo "scale factor is $scale_factor"
+scale_factor=$(tr -d '[:space:]' < "${scale_factor_file}")
+[[ "${scale_factor}" =~ ^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$ ]] || {
+    echo "Invalid scale factor in ${scale_factor_file}: ${scale_factor}" >&2
+    exit 1
+}
 
-bedtools genomecov -bg -scale $scale_factor -i $out_dir/${out_sam_name}_bowtie2_fragments.bed -g $chrom_size > $out_dir/${out_sam_name}_bowtie2_fragments_normalized.bedgraph
-rm $out_dir/${out_sam_name}_bowtie2_fragments.bed
+mkdir -p "$(dirname "${output_bedgraph}")"
+tmp_dir=$(mktemp -d "$(dirname "${output_bedgraph}")/.bedgraph.XXXXXX")
+trap 'rm -rf "${tmp_dir}"' EXIT
+
+bedpe="${tmp_dir}/fragments.bedpe"
+clean_bedpe="${tmp_dir}/fragments.clean.bedpe"
+fragments="${tmp_dir}/fragments.bed"
+
+bedtools bamtobed -i "${bam}" -bedpe > "${bedpe}"
+awk '$1 == $4 && ($6 - $2) < 1000 { print }' "${bedpe}" > "${clean_bedpe}"
+awk 'BEGIN { OFS="\t" } { print $1, $2, $6 }' "${clean_bedpe}" \
+    | sort -k1,1 -k2,2n -k3,3n > "${fragments}"
+bedtools genomecov -bg -scale "${scale_factor}" -i "${fragments}" -g "${chrom_sizes}" \
+    > "${output_bedgraph}"
