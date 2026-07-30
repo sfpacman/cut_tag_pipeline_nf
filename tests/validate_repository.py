@@ -41,6 +41,30 @@ def is_safe_relative_path(value: object) -> bool:
     return all(segment not in {"", ".", ".."} for segment in path.split("/"))
 
 
+def shell_call_options(path: Path) -> list[tuple[str, set[str]]]:
+    """Return quoted `bash .../wrapper.sh` calls and the named options passed."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    calls: list[tuple[str, set[str]]] = []
+    for index, line in enumerate(lines):
+        match = re.search(r'bash\s+"[^"]*/([^"/]+\.sh)"', line)
+        if match is None:
+            continue
+
+        block = [line]
+        cursor = index
+        while block[-1].rstrip().endswith("\\") and cursor + 1 < len(lines):
+            cursor += 1
+            block.append(lines[cursor])
+        options = set(re.findall(r"--[A-Za-z0-9-]+", "\n".join(block)))
+        calls.append((match.group(1), options))
+    return calls
+
+
+def accepted_shell_options(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
+    return set(re.findall(r"(?m)^\s*(--[A-Za-z0-9-]+)\)", source))
+
+
 def validate_yaml_examples() -> None:
     yaml_files = [
         REPO / "config/run.example.yaml",
@@ -365,6 +389,34 @@ def validate_scripts() -> None:
     for relative, required_options in named_interfaces.items():
         text = (REPO / relative).read_text(encoding="utf-8")
         check(all(option in text for option in required_options), f"{relative} uses explicit named paths")
+
+    wrapper_by_name: dict[str, Path] = {}
+    for relative in named_interfaces:
+        wrapper = REPO / relative
+        check(wrapper.name not in wrapper_by_name,
+              f"Public wrapper basename is unique: {wrapper.name}")
+        wrapper_by_name[wrapper.name] = wrapper
+
+    callers = [
+        RUN_NF,
+        REPO / "script/main/run_cut_tag.sh",
+        REPO / "script/main/run_peak_calling.sh",
+        REPO / "script/main/run_spike_in.sh",
+    ]
+    checked_calls = 0
+    for caller in callers:
+        for callee_name, passed_options in shell_call_options(caller):
+            if callee_name not in wrapper_by_name:
+                continue
+            accepted = accepted_shell_options(wrapper_by_name[callee_name])
+            unknown = sorted(passed_options.difference(accepted))
+            check(
+                not unknown,
+                f"{caller.relative_to(REPO)} passes only accepted options to {callee_name}",
+            )
+            checked_calls += 1
+    check(checked_calls >= 20,
+          "Workflow and dispatcher call sites were checked against wrapper option parsers")
 
     r_qc = (REPO / "script/post_processing/QC/parse_QC_summary.R").read_text(encoding="utf-8")
     check("hg38" not in r_qc and "GRCh38" not in r_qc,
