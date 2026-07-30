@@ -1,23 +1,97 @@
 nextflow_pipeline {
-    name "CUT&Tag run.nf non-stub integration execution"
+    name "CUT&Tag Stage 3 non-stub contract integration test"
     script "../run.nf"
     tag "pipeline"
     tag "integration"
 
-    test("CSV input executes script blocks and preserves control and replicate provenance") {
+    test("CSV input executes script blocks with custom paths and preserves dependency provenance") {
         when {
             params {
-                input                    = "${baseDir}/tests/data/samplesheet.csv"
-                samples                  = null
-                outdir                   = "$outputDir"
-                main_script_dir          = "${baseDir}/tests/fixtures/actual/script/main"
-                pooled_script_dir        = "${baseDir}/tests/fixtures/actual/script/pooled_sample_processing"
-                postprocess_script_dir   = "${baseDir}/tests/fixtures/actual/script/post_processing"
-                qc_script_dir            = "${baseDir}/tests/fixtures/actual/script/post_processing/QC"
-                ref_dir                  = "${baseDir}/debug/stub/ref"
-                run_pooled_peak_calling  = true
-                run_idr                  = true
-                run_postprocessing       = true
+                input                   = "${baseDir}/tests/data/samplesheet.csv"
+                samples                 = null
+                outdir                  = "$outputDir"
+                main_script_dir         = "${baseDir}/tests/fixtures/actual/script/main"
+                common_script_dir       = "${baseDir}/script/common"
+                pooled_script_dir       = "${baseDir}/tests/fixtures/actual/script/pooled_sample_processing"
+                postprocess_script_dir  = "${baseDir}/tests/fixtures/actual/script/post_processing"
+                qc_script_dir           = "${baseDir}/tests/fixtures/actual/script/post_processing/QC"
+                ref_dir                 = "${baseDir}/debug/stub/ref"
+                run_pooled_peak_calling = true
+                run_idr                 = true
+                run_postprocessing      = true
+                output_layout = [
+                    samples_publish       : 'artifacts/sample_runs',
+                    pooled_publish        : 'artifacts/pooled_runs',
+                    idr_publish           : 'artifacts/idr_runs',
+                    postprocess_root      : 'reports/postprocess',
+                    postprocess_samples   : 'staged_samples',
+                    final_results         : 'deliverables',
+                    sample_dir            : 'sample-{sample}',
+                    group_dir             : 'group-{group}',
+                    fastqc                : 'quality/fastqc',
+                    trimmed               : 'reads/trimmed',
+                    bam                   : 'mapping/bam',
+                    bedgraph              : 'tracks/bedgraph',
+                    aligner_summary       : 'quality/alignment',
+                    duplicate_summary     : 'quality/duplicates',
+                    macs2                 : 'peaks/macs2',
+                    seacr                 : 'peaks/seacr',
+                    rose2                 : 'peaks/rose2',
+                    qc_summary            : 'quality/summary',
+                    final_bam             : 'files/bam',
+                    final_cpm             : 'files/cpm',
+                    final_peak            : 'files/peaks',
+                    final_macs2_peak      : 'files/peaks/macs2',
+                    final_seacr_peak      : 'files/peaks/seacr',
+                    final_aligner_qc      : 'quality/alignment',
+                    final_duplicate_qc    : 'quality/duplicates',
+                    final_fastqc          : 'quality/fastqc',
+                    final_fragment_length : 'quality/fragments'
+                ]
+                output_naming = [
+                    contract              : 'contract.tsv',
+                    alignment_stem        : '{sample}.{genome}.{aligner}',
+                    trimmed_r1_paired     : '{sample}.R1.paired.fastq.gz',
+                    trimmed_r1_unpaired   : '{sample}.R1.unpaired.fastq.gz',
+                    trimmed_r2_paired     : '{sample}.R2.paired.fastq.gz',
+                    trimmed_r2_unpaired   : '{sample}.R2.unpaired.fastq.gz',
+                    raw_bam               : '{alignment_stem}.raw.bam',
+                    sequence_depth        : '{alignment_stem}.depth.txt',
+                    sorted_bam            : '{alignment_stem}.sorted.bam',
+                    rmdup_bam             : '{alignment_stem}.rmdup.bam',
+                    filtered_bam          : '{alignment_stem}.q{mapq}.proper.bam',
+                    filtered_bai          : '{alignment_stem}.q{mapq}.proper.bam.bai',
+                    name_fixed_bam        : '{alignment_stem}.q{mapq}.namefix.bam',
+                    cpm_bigwig            : '{alignment_stem}.cpm.bw',
+                    scale_factor          : '{sample}.scale.txt',
+                    fragment_length       : '{sample}.fragment.txt',
+                    aligner_log           : '{sample}.{aligner}.log',
+                    duplicate_metrics     : '{alignment_stem}.duplicates.txt',
+                    bedgraph              : '{alignment_stem}.normalized.bedgraph',
+                    fastqc_r1             : '{sample}.R1.fastqc.html',
+                    fastqc_r2             : '{sample}.R2.fastqc.html',
+                    qc_summary            : '{sample}.qc.csv',
+                    no_peak_frip          : '{sample}.no_peak.frip',
+                    macs2_peak            : '{sample}.{genome}.peaks.narrowPeak',
+                    macs2_sorted_peak     : '{sample}.{genome}.peaks.sorted.narrowPeak',
+                    macs2_summary         : '{sample}.{genome}.macs2.log',
+                    pooled_peak           : '{group}.pooled.narrowPeak',
+                    pooled_summary        : '{group}.pooled.macs2.log',
+                    idr_peak              : '{group}.idr.narrowPeak',
+                    idr_summary           : '{group}.idr.log',
+                    final_qc_summary      : 'combined_qc.csv',
+                    final_frip_summary    : 'combined_frip.txt',
+                    run_summary           : 'run_samples.tsv'
+                ]
+                runtime = [
+                    genome                : 'testref',
+                    aligner               : 'bt2',
+                    min_mapq              : 7,
+                    effective_genome_size : 1000000,
+                    macs2_genome_size     : '1000000',
+                    idr_threshold         : '0.1',
+                    rose2_genome          : 'TESTREF'
+                ]
             }
         }
 
@@ -31,32 +105,49 @@ nextflow_pipeline {
             def expected = manifest.readLines()
                 .collect { it.trim() }
                 .findAll { it && !it.startsWith('#') }
-
-            assert expected.size() == 53
+            assert expected.size() == 105
             expected.each { relativePath ->
                 def outputFile = new File(params.outdir.toString(), relativePath)
                 assert outputFile.isFile(): "Missing integration output: ${relativePath}"
                 assert outputFile.length() > 0: "Integration output is empty: ${relativePath}"
             }
 
-            def controlCheck = new File(params.outdir.toString(), 'samples/IgG_rep1/dependency_check.tsv').text
-            def replicate1Check = new File(params.outdir.toString(), 'samples/H3K27ac_rep1/dependency_check.tsv').text
-            def replicate2Check = new File(params.outdir.toString(), 'samples/H3K27ac_rep2/dependency_check.tsv').text
+            def sampleRoot = 'artifacts/sample_runs'
+            def controlCheck = new File(params.outdir.toString(), "${sampleRoot}/sample-IgG_rep1/dependency_check.tsv").text
+            def replicate1Check = new File(params.outdir.toString(), "${sampleRoot}/sample-H3K27ac_rep1/dependency_check.tsv").text
+            def replicate2Check = new File(params.outdir.toString(), "${sampleRoot}/sample-H3K27ac_rep2/dependency_check.tsv").text
             assert controlCheck.contains('IgG_rep1\tNONE')
             assert replicate1Check.contains('H3K27ac_rep1\tIgG_rep1')
             assert replicate2Check.contains('H3K27ac_rep2\tIgG_rep1')
 
-            def pooled = new File(params.outdir.toString(), 'pooled_peaks/H3K27ac/H3K27ac_pooled_sorted_peaks.narrowPeak').text
+            def pooled = new File(
+                params.outdir.toString(),
+                'artifacts/pooled_runs/group-H3K27ac/H3K27ac.pooled.narrowPeak'
+            ).text
             assert pooled.contains('#control=IgG_rep1')
             assert pooled.indexOf('#replicate_1=H3K27ac_rep1') < pooled.indexOf('#replicate_2=H3K27ac_rep2')
 
-            def idr = new File(params.outdir.toString(), 'idr/H3K27ac/H3K27ac_pooled_sorted_peaks.idr.narrowPeak').text
+            def idr = new File(
+                params.outdir.toString(),
+                'artifacts/idr_runs/group-H3K27ac/H3K27ac.idr.narrowPeak'
+            ).text
             assert idr.contains('#idr=passed')
 
-            def summary = new File(params.outdir.toString(), 'post_processing/final_results/integration_summary.tsv').text
-            assert summary.contains('H3K27ac_rep1\tIgG_rep1')
-            assert summary.contains('H3K27ac_rep2\tIgG_rep1')
-            assert summary.contains('IgG_rep1\tNONE')
+            def finalSummary = new File(
+                params.outdir.toString(),
+                'reports/postprocess/deliverables/integration_summary.tsv'
+            ).text
+            assert finalSummary.contains('H3K27ac_rep1\tIgG_rep1')
+            assert finalSummary.contains('H3K27ac_rep2\tIgG_rep1')
+            assert finalSummary.contains('IgG_rep1\tNONE')
+
+            def contract = new File(
+                params.outdir.toString(),
+                'artifacts/sample_runs/sample-H3K27ac_rep1/contract.tsv'
+            ).text
+            assert contract.contains('dir.bam\tmapping/bam')
+            assert contract.contains('runtime.genome\ttestref')
+            assert !new File(params.outdir.toString(), 'samples/H3K27ac_rep1/alignment/bam').exists()
         }
     }
 }

@@ -1,24 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 12 )); then
-    echo "Usage: run_cut_tag.sh FASTQ1 FASTQ2 OUT_DIR SAMPLE SCRIPT_DIR REF_DIR SKIP_TRIMMED NO_ROSE2 NO_SPIKEIN PEAK_CALLER CTRL_BEDGRAPH CTRL_BAM [IS_TF]" >&2
-    exit 2
-fi
+usage() {
+    echo 'Fixture run_cut_tag.sh expects the Stage 3 named argument interface' >&2
+}
 
-fastq_1=$1
-fastq_2=$2
-out_dir=$3
-sample=$4
-peak_caller=${10,,}
-control_bedgraph=${11}
-control_bam=${12}
+fastq1=''; fastq2=''; output_root=''; sample=''; script_dir=''; common_dir=''; contract=''
+skip_trimmed='false'; run_rose2='false'; spikein='false'; peak_caller=''
+control_bedgraph=''; control_bam=''; is_tf='false'
+while (( $# > 0 )); do
+    case "$1" in
+        --fastq1) fastq1=${2:-}; shift 2 ;;
+        --fastq2) fastq2=${2:-}; shift 2 ;;
+        --output-root) output_root=${2:-}; shift 2 ;;
+        --sample) sample=${2:-}; shift 2 ;;
+        --script-dir) script_dir=${2:-}; shift 2 ;;
+        --common-dir) common_dir=${2:-}; shift 2 ;;
+        --contract) contract=${2:-}; shift 2 ;;
+        --skip-trimmed) skip_trimmed=${2:-}; shift 2 ;;
+        --run-rose2) run_rose2=${2:-}; shift 2 ;;
+        --spikein) spikein=${2:-}; shift 2 ;;
+        --peak-caller) peak_caller=${2:-}; shift 2 ;;
+        --control-bedgraph) control_bedgraph=${2:-}; shift 2 ;;
+        --control-bam) control_bam=${2:-}; shift 2 ;;
+        --is-tf) is_tf=${2:-}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown fixture argument: $1" >&2; exit 2 ;;
+    esac
+done
 
-[[ -s "${fastq_1}" && -s "${fastq_2}" ]] || {
+for required in fastq1 fastq2 output_root sample common_dir contract peak_caller; do
+    [[ -n "${!required}" ]] || { echo "Missing fixture argument: ${required}" >&2; exit 2; }
+done
+[[ -s "${fastq1}" && -s "${fastq2}" ]] || {
     echo "Fixture FASTQ inputs are missing for ${sample}" >&2
     exit 1
 }
-gzip -t "${fastq_1}" "${fastq_2}"
+gzip -t "${fastq1}" "${fastq2}"
+# shellcheck source=../../../../../script/common/output_contract.sh
+source "${common_dir}/output_contract.sh"
+[[ "$(contract_require "${contract}" sample.id)" == "${sample}" ]] || {
+    echo "Fixture contract does not belong to ${sample}" >&2
+    exit 1
+}
 
 control_id=NONE
 if [[ -n "${control_bam}" || -n "${control_bedgraph}" ]]; then
@@ -30,71 +54,87 @@ if [[ -n "${control_bam}" || -n "${control_bedgraph}" ]]; then
         echo "Treatment ${sample} received empty control files" >&2
         exit 1
     }
-
     control_id=$(awk -F= '$1 == "sample" { print $2; exit }' "${control_bam}")
     bedgraph_control_id=$(awk -F= '$1 == "sample" { print $2; exit }' "${control_bedgraph}")
     [[ -n "${control_id}" && "${control_id}" == "${bedgraph_control_id}" ]] || {
-        echo "Treatment ${sample} received mismatched control BAM and bedGraph files" >&2
+        echo "Treatment ${sample} received mismatched control files" >&2
         exit 1
     }
 fi
 
-mkdir -p \
-    "${out_dir}/alignment/bam/bowtie2_summary" \
-    "${out_dir}/alignment/bam/picard_summary" \
-    "${out_dir}/alignment/bed" \
-    "${out_dir}/fastqc" \
-    "${out_dir}/peak_calling/macs2" \
-    "${out_dir}/peak_calling/SEACR" \
-    "${out_dir}/QC_summary"
-
-write_marker() {
-    local output_file=$1
+write_marker_key() {
+    local key=$1
     local artifact=$2
+    local output
+    output=$(contract_output_path "${contract}" "${output_root}" "${key}")
+    mkdir -p "$(dirname "${output}")"
     printf 'sample=%s\nartifact=%s\ncontrol=%s\n' \
-        "${sample}" "${artifact}" "${control_id}" > "${output_file}"
+        "${sample}" "${artifact}" "${control_id}" > "${output}"
 }
 
-raw_bam="${out_dir}/alignment/bam/${sample}_hg38_bowtie2.bam"
-filtered_bam="${out_dir}/alignment/bam/${sample}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted.bam"
-name_fixed_bam="${out_dir}/alignment/bam/${sample}_hg38_bowtie2_sorted_rmDup_qualityScore_2_sorted_by_name_fixed.bam"
-bedgraph="${out_dir}/alignment/bed/${sample}_hg38_bowtie2_fragments_normalized.bedgraph"
+for spec in \
+    'file.raw_bam:raw_bam' \
+    'file.sequence_depth:sequence_depth' \
+    'file.sorted_bam:sorted_bam' \
+    'file.rmdup_bam:rmdup_bam' \
+    'file.filtered_bam:filtered_bam' \
+    'file.filtered_bai:filtered_bai' \
+    'file.name_fixed_bam:name_fixed_bam' \
+    'file.cpm_bigwig:cpm_bigwig' \
+    'file.scale_factor:scale_factor' \
+    'file.aligner_log:aligner_log' \
+    'file.duplicate_metrics:duplicate_metrics' \
+    'file.bedgraph:bedgraph' \
+    'file.fastqc_r1:fastqc_r1' \
+    'file.fastqc_r2:fastqc_r2'; do
+    write_marker_key "${spec%%:*}" "${spec#*:}"
+done
 
-write_marker "${raw_bam}" raw_bam
-write_marker "${filtered_bam}" filtered_bam
-write_marker "${filtered_bam}.bai" bam_index
-write_marker "${name_fixed_bam}" name_fixed_bam
-write_marker "${out_dir}/alignment/bam/${sample}_hg38_bowtie2_sorted_CPM.bw" cpm_bigwig
-write_marker "${out_dir}/alignment/bam/${sample}_fragmentLen.txt" fragment_length
-printf '1\n' > "${out_dir}/alignment/bam/${sample}.scaleFactor"
-write_marker "${out_dir}/alignment/bam/bowtie2_summary/${sample}_bowtie2.log" bowtie2_log
-write_marker "${out_dir}/alignment/bam/picard_summary/${sample}_hg38_bowtie2_picard_rmDup.txt" picard_log
-write_marker "${bedgraph}" normalized_bedgraph
-write_marker "${out_dir}/fastqc/${sample}_R1_fastqc.html" fastqc_r1
-write_marker "${out_dir}/fastqc/${sample}_R2_fastqc.html" fastqc_r2
-printf 'sample,control,status\n%s,%s,ok\n' "${sample}" "${control_id}" \
-    > "${out_dir}/QC_summary/${sample}_qc_summary.csv"
-printf 'sample\tcontrol\n%s\t%s\n' "${sample}" "${control_id}" \
-    > "${out_dir}/dependency_check.tsv"
+case "${skip_trimmed,,}" in
+    false|no|n|0|'')
+        for spec in \
+            'file.trimmed_r1_paired:trimmed_r1_paired' \
+            'file.trimmed_r1_unpaired:trimmed_r1_unpaired' \
+            'file.trimmed_r2_paired:trimmed_r2_paired' \
+            'file.trimmed_r2_unpaired:trimmed_r2_unpaired'; do
+            write_marker_key "${spec%%:*}" "${spec#*:}"
+        done
+        ;;
+    true|yes|y|1) ;;
+    *) echo "Invalid skip-trimmed value: ${skip_trimmed}" >&2; exit 2 ;;
+esac
 
-case "${peak_caller}" in
+case "${spikein,,}" in
+    true|yes|y|1)
+        write_marker_key file.spike_bam spike_bam
+        write_marker_key file.spike_sequence_depth spike_sequence_depth
+        write_marker_key file.spike_aligner_log spike_aligner_log
+        ;;
+    false|no|n|0|'') ;;
+    *) echo "Invalid spikein value: ${spikein}" >&2; exit 2 ;;
+esac
+
+case "${peak_caller,,}" in
     macs2)
-        peak_prefix="${out_dir}/peak_calling/macs2/${sample}_hg38"
-        printf 'chr1\t100\t200\t%s_peak\t1000\t.\t10\t20\t30\t50\n' "${sample}" \
-            > "${peak_prefix}_peaks.narrowPeak"
-        cp "${peak_prefix}_peaks.narrowPeak" "${peak_prefix}_sorted_peaks.narrowPeak"
-        write_marker "${peak_prefix}_macs2_summary.txt" macs2_summary
+        peak=$(contract_output_path "${contract}" "${output_root}" file.macs2_peak)
+        sorted_peak=$(contract_output_path "${contract}" "${output_root}" file.macs2_sorted_peak)
+        summary=$(contract_output_path "${contract}" "${output_root}" file.macs2_summary)
+        mkdir -p "$(dirname "${peak}")" "$(dirname "${sorted_peak}")" "$(dirname "${summary}")"
+        printf 'chr1\t100\t200\t%s_peak\t1000\t.\t10\t20\t30\t50\n' "${sample}" > "${peak}"
+        cp "${peak}" "${sorted_peak}"
+        printf 'sample=%s\nartifact=macs2_summary\ncontrol=%s\n' "${sample}" "${control_id}" > "${summary}"
         ;;
     seacr)
         if [[ "${control_id}" == NONE ]]; then
-            peak_file="${out_dir}/peak_calling/SEACR/${sample}_hg38_seacr_top0.01.peak.stringent.bed"
+            peak=$(contract_output_path "${contract}" "${output_root}" file.seacr_no_control_peak)
         else
-            peak_file="${out_dir}/peak_calling/SEACR/${sample}_hg38_seacr_ctrl.peak.stringent.bed"
+            peak=$(contract_output_path "${contract}" "${output_root}" file.seacr_control_peak)
         fi
-        printf 'chr1\t100\t200\t1\n' > "${peak_file}"
+        mkdir -p "$(dirname "${peak}")"
+        printf 'chr1\t100\t200\t1\n' > "${peak}"
         ;;
-    *)
-        echo "Unsupported peak caller in test fixture: ${peak_caller}" >&2
-        exit 2
-        ;;
+    *) echo "Unsupported fixture peak caller: ${peak_caller}" >&2; exit 2 ;;
 esac
+
+printf 'sample\tcontrol\n%s\t%s\n' "${sample}" "${control_id}" \
+    > "${output_root}/dependency_check.tsv"

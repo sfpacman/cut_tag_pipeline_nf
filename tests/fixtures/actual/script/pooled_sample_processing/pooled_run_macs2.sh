@@ -1,55 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 4 )); then
-    echo "Usage: pooled_run_macs2.sh OUTPUT_PREFIX CONTROL_BAM REPLICATE_BAM REPLICATE_BAM [REPLICATE_BAM ...]" >&2
-    exit 2
-fi
-
-output_prefix=$1
-control_bam=$2
-shift 2
-replicate_bams=("$@")
-
-[[ -s "${control_bam}" ]] || {
-    echo "Pooled fixture received no control BAM" >&2
-    exit 1
-}
-(( ${#replicate_bams[@]} >= 2 )) || {
-    echo "Pooled fixture requires at least two replicate BAMs" >&2
-    exit 1
-}
-
-control_id=$(awk -F= '$1 == "sample" { print $2; exit }' "${control_bam}")
-[[ -n "${control_id}" ]] || {
-    echo "Control BAM marker is missing" >&2
-    exit 1
-}
-
-replicate_ids=()
-for bam in "${replicate_bams[@]}"; do
-    [[ -s "${bam}" ]] || {
-        echo "Pooled fixture received an empty replicate BAM: ${bam}" >&2
-        exit 1
-    }
-    replicate_id=$(awk -F= '$1 == "sample" { print $2; exit }' "${bam}")
-    [[ -n "${replicate_id}" ]] || {
-        echo "Replicate BAM marker is missing: ${bam}" >&2
-        exit 1
-    }
-    replicate_ids+=("${replicate_id}")
+output_peak=''; output_summary=''; control_bam=''; genome_size=''; replicate_bams=()
+while (( $# > 0 )); do
+    case "$1" in
+        --output-peak) output_peak=${2:-}; shift 2 ;;
+        --output-summary) output_summary=${2:-}; shift 2 ;;
+        --control-bam) control_bam=${2:-}; shift 2 ;;
+        --genome-size) genome_size=${2:-}; shift 2 ;;
+        --replicate-bam) replicate_bams+=("${2:-}"); shift 2 ;;
+        *) echo "Unknown pooled fixture argument: $1" >&2; exit 2 ;;
+    esac
 done
-
-out_dir=$(dirname "${output_prefix}")
-group=$(basename "${output_prefix}")
-mkdir -p "${out_dir}"
-output_peak="${out_dir}/${group}_pooled_sorted_peaks.narrowPeak"
+[[ -n "${output_peak}" && -n "${output_summary}" && -n "${genome_size}" ]] || exit 2
+(( ${#replicate_bams[@]} == 2 )) || { echo 'Expected two replicate BAMs' >&2; exit 1; }
+[[ -s "${control_bam}" ]] || { echo 'Control BAM is missing' >&2; exit 1; }
+control_id=$(awk -F= '$1 == "sample" { print $2; exit }' "${control_bam}")
+mkdir -p "$(dirname "${output_peak}")" "$(dirname "${output_summary}")"
 {
+    printf 'chr1\t100\t200\tpooled\t1000\t.\t10\t20\t30\t50\n'
     printf '#control=%s\n' "${control_id}"
     index=1
-    for replicate_id in "${replicate_ids[@]}"; do
-        printf '#replicate_%s=%s\n' "${index}" "${replicate_id}"
+    for bam in "${replicate_bams[@]}"; do
+        sample=$(awk -F= '$1 == "sample" { print $2; exit }' "${bam}")
+        printf '#replicate_%s=%s\n' "${index}" "${sample}"
         index=$((index + 1))
     done
-    printf 'chr1\t100\t250\t%s_pooled\t1000\t.\t20\t40\t60\t75\n' "${group}"
 } > "${output_peak}"
+printf 'genome_size=%s\nreplicates=%s\n' "${genome_size}" "${#replicate_bams[@]}" > "${output_summary}"

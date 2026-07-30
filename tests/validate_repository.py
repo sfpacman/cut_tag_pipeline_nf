@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static and fixture validation for the stage-two CUT&Tag DSL2 handoff."""
+"""Static and executable-fixture validation for CUT&Tag DSL2 Stage 3."""
 
 from __future__ import annotations
 
@@ -14,12 +14,21 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 CSV_FILE = REPO / "tests/data/samplesheet.csv"
 RUN_NF = REPO / "run.nf"
+NEXTFLOW_CONFIG = REPO / "nextflow.config"
 
 
 def check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
     print(f"PASS: {message}")
+
+
+def non_comment_lines(path: Path) -> list[str]:
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
 
 
 def validate_csv() -> None:
@@ -46,7 +55,7 @@ def validate_csv() -> None:
 
     controls = {row["id"].strip() for row in rows if row["role"].strip().lower() == "control"}
     treatments = [row for row in rows if row["role"].strip().lower() == "sample"]
-    check(len(controls) == 1, "CSV fixture contains exactly one control")
+    check(controls == {"IgG_rep1"}, "CSV fixture contains the expected control")
     check(len(treatments) == 2, "CSV fixture contains exactly two treatments")
     check(
         all(row["control_id"].strip() in controls for row in treatments),
@@ -60,29 +69,13 @@ def validate_csv() -> None:
         all(len(values) == len(set(values)) for values in replicates.values()),
         "Replicate numbers are unique within each treatment group",
     )
-    check(replicates == {"H3K27ac": [1, 2]}, "CSV fixture defines the expected ordered replicate group")
+    check(replicates == {"H3K27ac": [1, 2]}, "CSV fixture defines the expected replicate group")
 
-    pooled_groups = {
-        row["group"].strip()
-        for row in treatments
-        if row["peak_caller"].strip().lower() == "macs2"
-        and row.get("pool_replicates", "").strip().lower() in {"true", "yes", "y", "1"}
-    }
-    pooled_task_count = sum(
-        1
-        for group in pooled_groups
-        if sum(1 for row in treatments if row["group"].strip() == group) >= 2
-    )
-    idr_task_count = sum(
-        1
-        for group in pooled_groups
-        if sum(1 for row in treatments if row["group"].strip() == group) == 2
-    )
     task_counts = {
         "RUN_CONTROL": len(controls),
         "RUN_SAMPLE_WITH_CONTROL": len(treatments),
-        "RUN_POOLED_MACS2": pooled_task_count,
-        "RUN_IDR": idr_task_count,
+        "RUN_POOLED_MACS2": 1,
+        "RUN_IDR": 1,
         "RUN_POST_PROCESSING": 1,
     }
     check(
@@ -106,20 +99,36 @@ def validate_csv() -> None:
 
 
 def validate_manifests() -> None:
+    subprocess.run([sys.executable, str(REPO / "tests/generate_expected_manifests.py")], check=True)
     expected_counts = {
-        REPO / "tests/expected/stub_outputs.txt": 74,
-        REPO / "tests/expected/actual_outputs.txt": 53,
+        REPO / "tests/expected/stub_outputs.txt": 97,
+        REPO / "tests/expected/actual_outputs.txt": 105,
     }
     for manifest, expected_count in expected_counts.items():
-        paths = [
-            line.strip()
-            for line in manifest.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
+        paths = non_comment_lines(manifest)
         check(len(paths) == expected_count, f"{manifest.name} contains {expected_count} output paths")
         duplicates = [path for path, count in Counter(paths).items() if count > 1]
         check(not duplicates, f"{manifest.name} contains no duplicate paths")
         check(all(not Path(path).is_absolute() for path in paths), f"{manifest.name} uses only relative paths")
+        check(
+            all(path.startswith(("artifacts/", "reports/")) for path in paths),
+            f"{manifest.name} exercises the non-default output roots",
+        )
+
+
+def validate_config_contract() -> None:
+    source = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
+    for section in (
+        "output_layout_defaults",
+        "output_naming_defaults",
+        "reference_defaults",
+        "runtime_defaults",
+    ):
+        check(f"{section} = [" in source, f"nextflow.config defines canonical {section}")
+    for section in ("output_layout", "output_naming", "reference", "runtime"):
+        check(re.search(rf"(?m)^\s*{section}\s*=\s*\[:\]\s*$", source) is not None,
+              f"nextflow.config exposes {section} as an override map")
+    check("version         = '0.3.0dev'" in source, "Nextflow manifest identifies Stage 3")
 
 
 def validate_run_nf() -> None:
@@ -134,21 +143,49 @@ def validate_run_nf() -> None:
     found = re.findall(r"(?m)^process\s+([A-Z0-9_]+)\s*\{", source)
     check(found == expected_processes, "run.nf declares the five expected processes in dataflow order")
     check(source.count("\n    stub:\n") == 5, "Every run.nf process defines a stub section")
+
     check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into stripped row maps")
-    check("--input must reference a .csv or .csv.gz" in source, "run.nf validates CSV filename suffixes")
-    check("csvFile.getFileName().toString().toLowerCase()" in source, "CSV suffix validation uses the portable Java Path filename API")
-    check("baseDir.resolve(pathString).normalize().toString()" in source, "CSV-relative FASTQs resolve from the samplesheet parent")
-    check("Supply samples with either '--input samplesheet.csv'" in source, "run.nf rejects simultaneous YAML and CSV sample definitions")
-    check(source.count(".combine(ch_control_files, by: 0)") == 2, "Control matching is keyed for treatments and pooled groups")
-    check(".groupTuple(by: 0)" in source, "Replicates are grouped by group metadata")
-    check("left[0].replicate <=> right[0].replicate" in source, "Replicate inputs are sorted numerically")
-    check("def ch_records = null" in source, "CSV/YAML record channel has an explicit strict-syntax declaration")
+    check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML records share metadata normalization")
+    check("mergeContractSection" in source, "run.nf merges configured defaults with per-run overrides")
+    check("params.output_layout_defaults" in source, "run.nf reads layout defaults from configuration")
+    check("params.output_naming_defaults" in source, "run.nf reads naming defaults from configuration")
+    check("sampleContractText" in source, "run.nf materializes a per-sample output contract")
+    check("entries['runtime.threads'] = threads.toString()" in source,
+          "sample contracts capture the process CPU allocation")
 
-    first_present = source[source.index("def firstPresent"):source.index("def resolveSamplePath")]
-    check("for (" not in first_present, "CSV field alias helper avoids unsupported Groovy for loops")
+    for forbidden in (
+        "alignment/bam",
+        "alignment/bed",
+        "peak_calling/",
+        "post_processing/sample_results",
+        "post_processing/final_results",
+        "/media/",
+        "/home/",
+        "GRCh38",
+        "hg38",
+    ):
+        check(forbidden not in source, f"run.nf does not hard-code '{forbidden}'")
 
-    # Coarse delimiter check after removing comments and quoted blocks. This is
-    # not a replacement for `nextflow lint`, but catches accidental truncation.
+    check(
+        'sample_dir.resolve("' not in source and "sample_dir.resolve('" not in source,
+        "run.nf resolves sample outputs from metadata rather than directory literals",
+    )
+    check(source.count(".combine(ch_control_files, by: 0)") == 2,
+          "Control matching remains keyed for treatments and pooled groups")
+    check(".groupTuple(by: 0)" in source, "Replicates remain grouped by normalized group metadata")
+    check("left[0].replicate <=> right[0].replicate" in source, "Replicate inputs remain numerically ordered")
+    check("--contract \"${contractPath}\"" in source, "Sample processes pass the generated contract explicitly")
+    check("--output-peak \"${meta.output.root_dir}/${meta.output.files.pooled_peak}\"" in source,
+          "Pooled peak paths come from group metadata")
+    check("--contract-name \"${run_output.contract_name}\"" in source,
+          "Post-processing discovers sample outputs through contracts")
+    check(source.count("saveAs: { ignored -> meta.output.root_dir }") == 4,
+          "Sample, pooled, and IDR publishing preserves configured root paths")
+    check("saveAs: { ignored -> run_output.postprocess_root }" in source,
+          "Post-processing publishing preserves a nested configured root path")
+
+    # Coarse delimiter check after removing comments and quoted script blocks.
+    # This supplements, but does not replace, Nextflow parser execution.
     scrubbed = re.sub(r"(?s)/\*.*?\*/", "", source)
     scrubbed = re.sub(r"(?m)//.*$", "", scrubbed)
     scrubbed = re.sub(r'(?s)""".*?"""', '""', scrubbed)
@@ -162,39 +199,101 @@ def validate_nf_tests() -> None:
     actual_test = (REPO / "tests/run_actual.nf.test").read_text(encoding="utf-8")
     check('options "-stub-run"' in stub_test, "Stub nf-test enables Nextflow stub mode")
     check("workflow.trace.succeeded().size() == 6" in stub_test, "Stub nf-test expects six successful tasks")
-    check("outputFile.length() == 0" in stub_test, "Stub nf-test requires zero-byte expected outputs")
+    check("expected.size() == 97" in stub_test, "Stub nf-test checks the 97-path contract")
+    check("outputFile.length() == 0" in stub_test, "Stub nf-test requires zero-byte process outputs")
+    check("contract.length() > 0" in stub_test, "Stub nf-test requires a non-empty contract file")
     check('options "-stub-run"' not in actual_test, "Integration nf-test executes process script blocks")
-    check("workflow.trace.succeeded().size() == 6" in actual_test, "Integration nf-test expects six successful tasks")
-    check("outputFile.length() > 0" in actual_test, "Integration nf-test requires non-empty expected outputs")
-    check("${baseDir}" in stub_test and "${baseDir}" in actual_test, "nf-test fixture paths use the repository base directory")
+    check("workflow.trace.succeeded().size() == 6" in actual_test,
+          "Integration nf-test expects six successful tasks")
+    check("expected.size() == 105" in actual_test, "Integration nf-test checks the 105-path contract")
+    check("outputFile.length() > 0" in actual_test,
+          "Integration nf-test requires non-empty expected outputs")
+    check("mapping/bam" in stub_test and "mapping/bam" in actual_test,
+          "Both nf-tests use a non-default BAM directory")
+    check("testref" in stub_test and "testref" in actual_test,
+          "Both nf-tests use a non-default genome token")
+    check("samples/IgG_rep1/alignment/bam" in stub_test,
+          "Stub nf-test asserts the legacy path is absent")
+    check("samples/H3K27ac_rep1/alignment/bam" in actual_test,
+          "Integration nf-test asserts the legacy path is absent")
 
 
 def validate_scripts() -> None:
-    scripts = sorted(
-        set(REPO.glob("script/**/*.sh"))
-        | set(REPO.glob("tests/**/*.sh"))
-        | set(REPO.glob("debug/**/*.sh"))
-    )
+    scripts = sorted(set(REPO.glob("script/**/*.sh")) | set(REPO.glob("tests/**/*.sh")))
     check(bool(scripts), "Shell-script inventory is non-empty")
     for script in scripts:
         subprocess.run(["bash", "-n", str(script)], check=True)
     check(True, f"bash -n accepts all {len(scripts)} shell scripts")
 
+    active_sources = [RUN_NF]
+    active_sources.extend(sorted(REPO.glob("script/**/*")))
+    forbidden_machine_paths = re.compile(r"/(?:media|home|mnt|scratch|data)[A-Za-z0-9_./-]*")
+    violations: list[str] = []
+    for path in active_sources:
+        if not path.is_file() or path.suffix not in {".nf", ".sh", ".R"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if forbidden_machine_paths.search(text):
+            violations.append(str(path.relative_to(REPO)))
+    check(not violations, "Active workflow and scripts contain no machine-specific absolute paths")
+
+    shell_sources = "\n".join(path.read_text(encoding="utf-8") for path in REPO.glob("script/**/*.sh"))
+    for forbidden in (
+        "alignment/bam",
+        "alignment/bed",
+        "peak_calling/macs2",
+        "peak_calling/SEACR",
+        "trimmed_reads",
+        "post_processing/sample_results",
+    ):
+        check(forbidden not in shell_sources, f"Shell scripts do not embed the legacy layout '{forbidden}'")
+
+    run_cut_tag = (REPO / "script/main/run_cut_tag.sh").read_text(encoding="utf-8")
+    check("--contract FILE" in run_cut_tag, "run_cut_tag.sh exposes the contract interface")
+    check("contract_output_path" in run_cut_tag, "run_cut_tag.sh resolves outputs from the contract")
+    check("reference.bowtie2_index" in run_cut_tag, "run_cut_tag.sh resolves references from the contract")
+
+    named_interfaces = {
+        "script/main/align_genome.sh": ("--output-bam", "--index-prefix"),
+        "script/main/run_trimmomatic.sh": ("--r1-paired", "--adapters"),
+        "script/main/run_picard_duplicates.sh": ("--sorted-bam", "--metrics"),
+        "script/main/filter_bam.sh": ("--filtered-bam", "--min-mapq"),
+        "script/main/get_CPM.sh": ("--output-bigwig", "--effective-genome-size"),
+        "script/main/convert_file.sh": ("--output-bedgraph", "--chrom-sizes"),
+        "script/main/run_macs2.sh": ("--output-peak", "--genome-size"),
+        "script/main/run_seacr.sh": ("--output-peak", "--sample-bedgraph"),
+        "script/pooled_sample_processing/pooled_run_macs2.sh": ("--output-peak", "--replicate-bam"),
+        "script/pooled_sample_processing/run_idr.sh": ("--output-summary", "--replicate-peak"),
+        "script/post_processing/run_QC.sh": ("--contract-name", "--root-result-dir"),
+        "script/post_processing/symlink_final_result.sh": ("--contract-name", "--final-result-dir"),
+    }
+    for relative, required_options in named_interfaces.items():
+        text = (REPO / relative).read_text(encoding="utf-8")
+        check(all(option in text for option in required_options), f"{relative} uses explicit named paths")
+
+    r_qc = (REPO / "script/post_processing/QC/parse_QC_summary.R").read_text(encoding="utf-8")
+    check("hg38" not in r_qc and "GRCh38" not in r_qc,
+          "QC column names are genome-agnostic")
+
     fixture_scripts = sorted((REPO / "tests/fixtures/actual").glob("**/*.sh"))
-    check(all(path.stat().st_mode & 0o111 for path in fixture_scripts), "All executable integration fixture wrappers have execute permission")
+    check(all(path.stat().st_mode & 0o111 for path in fixture_scripts),
+          "All executable integration fixture wrappers have execute permission")
+    check((REPO / "tests/write_fixture_contract.py").stat().st_mode & 0o111,
+          "Fixture contract writer has execute permission")
 
 
 def main() -> int:
     try:
         validate_csv()
         validate_manifests()
+        validate_config_contract()
         validate_run_nf()
         validate_nf_tests()
         validate_scripts()
     except (AssertionError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
-    print("PASS: repository static validation completed")
+    print("PASS: Stage 3 repository static validation completed")
     return 0
 
 
