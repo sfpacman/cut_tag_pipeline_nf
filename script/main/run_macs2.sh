@@ -5,12 +5,12 @@ usage() {
     cat >&2 <<'USAGE'
 Usage: run_macs2.sh --sample-bam FILE --output-peak FILE \
   --output-sorted-peak FILE --output-summary FILE \
-  --control-bam FILE_OR_EMPTY --is-tf BOOL --genome-size VALUE
+  --control-bam FILE_OR_EMPTY --is-transcription-factor BOOL --genome-size VALUE
 USAGE
 }
 
 sample_bam=''; output_peak=''; output_sorted_peak=''; output_summary=''
-control_bam=''; is_tf='false'; genome_size=''
+control_bam=''; is_transcription_factor='false'; genome_size=''
 while (( $# > 0 )); do
     case "$1" in
         --sample-bam) sample_bam=${2:-}; shift 2 ;;
@@ -18,7 +18,7 @@ while (( $# > 0 )); do
         --output-sorted-peak) output_sorted_peak=${2:-}; shift 2 ;;
         --output-summary) output_summary=${2:-}; shift 2 ;;
         --control-bam) control_bam=${2:-}; shift 2 ;;
-        --is-tf) is_tf=${2:-}; shift 2 ;;
+        --is-transcription-factor) is_transcription_factor=${2:-}; shift 2 ;;
         --genome-size) genome_size=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
@@ -54,10 +54,10 @@ cmd=(
 if [[ -n "${control_bam}" ]]; then
     cmd+=( -c "${control_bam}" )
 fi
-case "${is_tf,,}" in
+case "${is_transcription_factor,,}" in
     true|yes|y|1) cmd+=( -p 1e-3 --nomodel ) ;;
     false|no|n|0|'') cmd+=( -p 1e-10 ) ;;
-    *) echo "is-tf must be true or false; received '${is_tf}'" >&2; exit 2 ;;
+    *) echo "is-transcription-factor must be true or false; received '${is_transcription_factor}'" >&2; exit 2 ;;
 esac
 
 "${cmd[@]}" 2> "${output_summary}"

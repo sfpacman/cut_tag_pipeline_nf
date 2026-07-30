@@ -3,55 +3,53 @@
 # nextflow run run.nf -params-file config/output.custom.example.yaml \
 #   --input config/run.example.csv --outdir results
 
-output_layout:
-  samples_publish: artifacts/sample_runs
-  pooled_publish: artifacts/pooled_runs
-  idr_publish: artifacts/idr_runs
-  postprocess_root: reports/postprocess
-  postprocess_samples: staged_samples
-  final_results: deliverables
-  sample_dir: sample-{sample}
-  group_dir: group-{group}
-  fastqc: quality/fastqc
-  trimmed: reads/trimmed
-  bam: mapping/bam
-  bedgraph: tracks/bedgraph
-  aligner_summary: quality/alignment
-  duplicate_summary: quality/duplicates
-  macs2: peaks/macs2
-  seacr: peaks/seacr
-  rose2: peaks/rose2
-  qc_summary: quality/summary
-  final_bam: files/bam
-  final_cpm: files/cpm
-  final_peak: files/peaks
-  final_macs2_peak: files/peaks/macs2
-  final_seacr_peak: files/peaks/seacr
-  final_aligner_qc: quality/alignment
-  final_duplicate_qc: quality/duplicates
-  final_fastqc: quality/fastqc
-  final_fragment_length: quality/fragments
+output_directories:
+  sample_results_dir: artifacts/sample_runs
+  pooled_results_dir: artifacts/pooled_runs
+  idr_results_dir: artifacts/idr_runs
+  post_processing_dir: reports/postprocess
+  post_processing_samples_dir: staged_samples
+  final_results_dir: deliverables
+  sample_dir_template: "sample-{sample}"
+  replicate_group_dir_template: "group-{replicate_group}"
+  fastqc_dir: quality/fastqc
+  trimmed_reads_dir: reads/trimmed
+  bam_dir: mapping/bam
+  bedgraph_dir: tracks/bedgraph
+  alignment_log_dir: quality/alignment
+  duplicate_metrics_dir: quality/duplicates
+  macs2_dir: peaks/macs2
+  seacr_dir: peaks/seacr
+  rose2_dir: peaks/rose2
+  qc_summary_dir: quality/summary
+  final_bam_dir: files/bam
+  final_cpm_dir: files/cpm
+  final_macs2_peak_dir: files/peaks/macs2
+  final_seacr_peak_dir: files/peaks/seacr
+  final_alignment_log_dir: quality/alignment
+  final_duplicate_metrics_dir: quality/duplicates
+  final_fastqc_dir: quality/fastqc
+  final_fragment_length_dir: quality/fragments
 
-output_naming:
-  contract: contract.tsv
-  alignment_stem: "{sample}.{genome}.{aligner}"
+output_filename_templates:
+  sample_manifest: sample-run-manifest.tsv
+  alignment_stem: "{sample}.{genome_id}.{aligner}"
   filtered_bam: "{alignment_stem}.q{mapq}.proper.bam"
   filtered_bai: "{alignment_stem}.q{mapq}.proper.bam.bai"
   bedgraph: "{alignment_stem}.normalized.bedgraph"
-  macs2_peak: "{sample}.{genome}.peaks.narrowPeak"
-  pooled_peak: "{group}.pooled.narrowPeak"
-  idr_peak: "{group}.idr.narrowPeak"
+  macs2_peak: "{sample}.{genome_id}.peaks.narrowPeak"
+  pooled_peak: "{replicate_group}.pooled.narrowPeak"
+  idr_peak: "{replicate_group}.idr.narrowPeak"
 
-reference:
-  adapters: trimmomatic/adapters/NEBNext-PE.fa
-  bowtie2_index: bowtie2_idx/GRCh38
-  target_bed: genome/GRCh38.primary.bed
-  chrom_sizes: genome/GRCh38.chrom.sizes
-  spikein_index: bowtie2_idx/ecoli
+reference_assets:
+  adapter_fasta: trimmomatic/adapters/NEBNext-PE.fa
+  bowtie2_index_prefix: bowtie2_idx/GRCh38
+  included_regions_bed: genome/GRCh38.primary.bed
+  chromosome_sizes: genome/GRCh38.chrom.sizes
+  spike_in_index_prefix: bowtie2_idx/ecoli
 
-runtime:
-  genome: GRCh38
-  aligner: bowtie2
+analysis:
+  genome_id: GRCh38
   min_mapq: 10
   effective_genome_size: 2913022398
   macs2_genome_size: hs

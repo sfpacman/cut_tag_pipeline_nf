@@ -1,4 +1,4 @@
-id,role,group,replicate,control_id,fastq_1,fastq_2,peak_caller,is_tf,skip_trimmed,run_rose2,spikein,pool_replicates
+id,role,replicate_group,replicate_number,control_id,fastq_1,fastq_2,peak_caller,is_transcription_factor,skip_trimming,run_rose2,use_spike_in,include_in_pooled_peak_calling
 IgG_rep1,control,IgG,1,,../debug/stub/IgG_rep1_R1.fastq.gz,../debug/stub/IgG_rep1_R2.fastq.gz,macs2,false,false,false,false,false
 H3K27ac_rep1,sample,H3K27ac,1,IgG_rep1,../debug/stub/H3K27ac_rep1_R1.fastq.gz,../debug/stub/H3K27ac_rep1_R2.fastq.gz,macs2,false,false,false,false,true
 H3K27ac_rep2,sample,H3K27ac,2,IgG_rep1,../debug/stub/H3K27ac_rep2_R1.fastq.gz,../debug/stub/H3K27ac_rep2_R2.fastq.gz,macs2,false,false,false,false,true

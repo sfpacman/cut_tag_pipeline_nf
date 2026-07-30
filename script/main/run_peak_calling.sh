@@ -6,13 +6,13 @@ usage() {
 Usage: run_peak_calling.sh --script-dir DIR --peak-caller macs2|seacr \
   --sample-bam FILE --sample-bedgraph FILE --output-peak FILE \
   [--output-sorted-peak FILE --output-summary FILE --control-bam FILE \
-   --control-bedgraph FILE --is-tf BOOL --genome-size VALUE]
+   --control-bedgraph FILE --is-transcription-factor BOOL --genome-size VALUE]
 USAGE
 }
 
 script_dir=''; peak_caller=''; sample_bam=''; sample_bedgraph=''; output_peak=''
 output_sorted_peak=''; output_summary=''; control_bam=''; control_bedgraph=''
-is_tf='false'; genome_size='hs'
+is_transcription_factor='false'; genome_size='hs'
 while (( $# > 0 )); do
     case "$1" in
         --script-dir) script_dir=${2:-}; shift 2 ;;
@@ -24,7 +24,7 @@ while (( $# > 0 )); do
         --output-summary) output_summary=${2:-}; shift 2 ;;
         --control-bam) control_bam=${2:-}; shift 2 ;;
         --control-bedgraph) control_bedgraph=${2:-}; shift 2 ;;
-        --is-tf) is_tf=${2:-}; shift 2 ;;
+        --is-transcription-factor) is_transcription_factor=${2:-}; shift 2 ;;
         --genome-size) genome_size=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
@@ -44,7 +44,7 @@ case "${peak_caller,,}" in
             --output-sorted-peak "${output_sorted_peak}" \
             --output-summary "${output_summary}" \
             --control-bam "${control_bam}" \
-            --is-tf "${is_tf}" \
+            --is-transcription-factor "${is_transcription_factor}" \
             --genome-size "${genome_size}"
         ;;
     seacr)

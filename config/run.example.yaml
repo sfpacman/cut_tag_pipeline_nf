@@ -1,58 +1,59 @@
 ---
 outdir: results
 
-# Pipeline-wide defaults. Any of these can be overridden on an individual
-# sample below.
+# Pipeline-wide defaults. Any setting below can be overridden for an
+# individual sample record.
 peak_caller: macs2
-skip_trimmed: false
+is_transcription_factor: false
+skip_trimming: false
 run_rose2: false
-spikein: false
-pool_replicates: true
+use_spike_in: false
+include_in_pooled_peak_calling: true
 run_pooled_peak_calling: true
 run_idr: true
-run_postprocessing: true
+run_post_processing: true
 
-# Optional Stage 3 overrides. Omitted keys inherit the canonical defaults in
-# nextflow.config. All output paths must be relative.
-output_layout:
-  samples_publish: results_by_sample
-  bam: alignment_files/bam
-  bedgraph: signal/bedgraph
-  macs2: peaks/macs2
+# Optional Stage 3 overrides. Omitted keys inherit canonical defaults from
+# nextflow.config. Output directories must be safe paths relative to outdir.
+output_directories:
+  sample_results_dir: results_by_sample
+  bam_dir: alignment_files/bam
+  bedgraph_dir: signal/bedgraph
+  macs2_dir: peaks/macs2
 
-output_naming:
-  alignment_stem: "{sample}.{genome}.{aligner}"
+output_filename_templates:
+  alignment_stem: "{sample}.{genome_id}.{aligner}"
   filtered_bam: "{alignment_stem}.q{mapq}.proper.bam"
 
-runtime:
-  genome: GRCh38
+analysis:
+  genome_id: GRCh38
   min_mapq: 10
 
 samples:
   - id: IgG_rep1
     role: control
-    group: IgG
-    replicate: 1
+    replicate_group: IgG
+    replicate_number: 1
     fastq_1: /absolute/path/to/IgG_rep1_R1.fastq.gz
     fastq_2: /absolute/path/to/IgG_rep1_R2.fastq.gz
     peak_caller: macs2
 
   - id: H3K27ac_rep1
     role: sample
-    group: H3K27ac
-    replicate: 1
+    replicate_group: H3K27ac
+    replicate_number: 1
     control_id: IgG_rep1
     fastq_1: /absolute/path/to/H3K27ac_rep1_R1.fastq.gz
     fastq_2: /absolute/path/to/H3K27ac_rep1_R2.fastq.gz
     peak_caller: macs2
-    is_tf: false
+    is_transcription_factor: false
 
   - id: H3K27ac_rep2
     role: sample
-    group: H3K27ac
-    replicate: 2
+    replicate_group: H3K27ac
+    replicate_number: 2
     control_id: IgG_rep1
     fastq_1: /absolute/path/to/H3K27ac_rep2_R1.fastq.gz
     fastq_2: /absolute/path/to/H3K27ac_rep2_R2.fastq.gz
     peak_caller: macs2
-    is_tf: false
+    is_transcription_factor: false
