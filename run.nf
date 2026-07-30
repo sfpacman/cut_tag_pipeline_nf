@@ -344,6 +344,47 @@ def normaliseOutputContract(
         runtimeKeys
     )
 
+    if (!layoutValues.sample_dir.toString().contains('{sample}')) {
+        throw new IllegalArgumentException(
+            "output_layout.sample_dir must contain the '{sample}' placeholder"
+        )
+    }
+    if (!layoutValues.group_dir.toString().contains('{group}')) {
+        throw new IllegalArgumentException(
+            "output_layout.group_dir must contain the '{group}' placeholder"
+        )
+    }
+    if (!namingValues.alignment_stem.toString().contains('{sample}')) {
+        throw new IllegalArgumentException(
+            "output_naming.alignment_stem must contain the '{sample}' placeholder"
+        )
+    }
+
+    def flattenedSampleOutputs = [
+        'filtered_bam',
+        'filtered_bai',
+        'cpm_bigwig',
+        'fragment_length',
+        'fastqc_r1',
+        'fastqc_r2',
+        'aligner_log',
+        'duplicate_metrics',
+        'macs2_peak',
+        'seacr_control_peak',
+        'seacr_no_control_peak'
+    ]
+    def nonUniqueFinalNames = flattenedSampleOutputs.findAll { key ->
+        def template = namingValues[key].toString()
+        !(template.contains('{sample}') || template.contains('{alignment_stem}'))
+    }
+    if (nonUniqueFinalNames) {
+        throw new IllegalArgumentException(
+            'The following output_naming templates are flattened into final-results directories ' +
+            "and must contain '{sample}' or '{alignment_stem}': " +
+            nonUniqueFinalNames.sort().join(', ')
+        )
+    }
+
     def layout = [:]
     layoutKeys.each { key ->
         layout[key] = requireRelativePath(layoutValues[key], "output_layout.${key}")
@@ -487,14 +528,22 @@ def buildGroupOutputs(groupId, contract) {
         'output_layout.group_dir',
         true
     )
+    def files = [
+        pooled_peak   : renderTemplate(contract.naming.pooled_peak, tokens, 'output_naming.pooled_peak', false),
+        pooled_summary: renderTemplate(contract.naming.pooled_summary, tokens, 'output_naming.pooled_summary', false),
+        idr_peak      : renderTemplate(contract.naming.idr_peak, tokens, 'output_naming.idr_peak', false),
+        idr_summary   : renderTemplate(contract.naming.idr_summary, tokens, 'output_naming.idr_summary', false)
+    ]
+    def collisions = files.groupBy { key, value -> value }.findAll { path, entries -> entries.size() > 1 }
+    if (collisions) {
+        throw new IllegalArgumentException(
+            "Group '${groupId}' output templates render to duplicate paths: ${collisions.keySet().sort()}"
+        )
+    }
+
     return [
         root_dir: rootDir,
-        files   : [
-            pooled_peak   : renderTemplate(contract.naming.pooled_peak, tokens, 'output_naming.pooled_peak', false),
-            pooled_summary: renderTemplate(contract.naming.pooled_summary, tokens, 'output_naming.pooled_summary', false),
-            idr_peak      : renderTemplate(contract.naming.idr_peak, tokens, 'output_naming.idr_peak', false),
-            idr_summary   : renderTemplate(contract.naming.idr_summary, tokens, 'output_naming.idr_summary', false)
-        ]
+        files   : files
     ]
 }
 
@@ -865,7 +914,10 @@ process RUN_POOLED_MACS2 {
     label 'process_high'
 
     publishDir "${params.outdir}/${pooled_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
-        saveAs: { ignored -> meta.output.root_dir }
+        saveAs: { filename ->
+            def basename = java.nio.file.Paths.get(filename.toString()).getFileName().toString()
+            "${meta.output.root_dir}/${basename}"
+        }
 
     input:
     tuple val(meta), val(replicate_meta), path(replicate_bams), path(control_bam)
@@ -902,7 +954,10 @@ process RUN_IDR {
     label 'process_medium'
 
     publishDir "${params.outdir}/${idr_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
-        saveAs: { ignored -> meta.output.root_dir }
+        saveAs: { filename ->
+            def basename = java.nio.file.Paths.get(filename.toString()).getFileName().toString()
+            "${meta.output.root_dir}/${basename}"
+        }
 
     input:
     tuple val(meta), path(replicate_peaks), path(pooled_peak)

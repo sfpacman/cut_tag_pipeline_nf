@@ -8,8 +8,11 @@ import gzip
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
+
+import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 CSV_FILE = REPO / "tests/data/samplesheet.csv"
@@ -29,6 +32,61 @@ def non_comment_lines(path: Path) -> list[str]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+
+
+def is_safe_relative_path(value: object) -> bool:
+    path = str(value).replace("\\", "/").strip()
+    if not path or path.startswith("/") or re.match(r"^[A-Za-z]:/", path):
+        return False
+    return all(segment not in {"", ".", ".."} for segment in path.split("/"))
+
+
+def validate_yaml_examples() -> None:
+    yaml_files = [
+        REPO / "config/run.example.yaml",
+        REPO / "config/run.stub.yaml",
+        REPO / "config/output.custom.example.yaml",
+    ]
+    documents: dict[Path, dict[str, object]] = {}
+    for path in yaml_files:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        check(isinstance(loaded, dict), f"{path.name} parses as a YAML mapping")
+        documents[path] = loaded
+
+        for section in ("output_layout", "reference"):
+            values = loaded.get(section, {})
+            check(isinstance(values, dict), f"{path.name} {section} is a mapping when present")
+            check(
+                all(is_safe_relative_path(value) for value in values.values()),
+                f"{path.name} {section} values are safe relative paths",
+            )
+
+        naming = loaded.get("output_naming", {})
+        check(isinstance(naming, dict), f"{path.name} output_naming is a mapping when present")
+        check(
+            all("/" not in str(value) and "\\" not in str(value) for value in naming.values()),
+            f"{path.name} output_naming values are filenames rather than paths",
+        )
+
+    custom = documents[REPO / "config/output.custom.example.yaml"]
+    custom_layout = custom["output_layout"]
+    custom_naming = custom["output_naming"]
+    check("{sample}" in str(custom_layout["sample_dir"]), "Custom sample directory includes {sample}")
+    check("{group}" in str(custom_layout["group_dir"]), "Custom group directory includes {group}")
+    check("{sample}" in str(custom_naming["alignment_stem"]), "Custom alignment stem includes {sample}")
+
+    for path in (REPO / "config/run.example.yaml", REPO / "config/run.stub.yaml"):
+        samples = documents[path].get("samples")
+        check(isinstance(samples, list) and samples, f"{path.name} contains a non-empty samples list")
+        ids = {str(sample["id"]) for sample in samples}
+        controls = {str(sample["id"]) for sample in samples if sample.get("role") == "control"}
+        treatments = [sample for sample in samples if sample.get("role") == "sample"]
+        check(len(ids) == len(samples), f"{path.name} sample IDs are unique")
+        check(bool(controls), f"{path.name} defines at least one control")
+        check(
+            all(str(sample.get("control_id")) in controls for sample in treatments),
+            f"{path.name} treatment control IDs resolve",
+        )
 
 
 def validate_csv() -> None:
@@ -152,6 +210,12 @@ def validate_run_nf() -> None:
     check("sampleContractText" in source, "run.nf materializes a per-sample output contract")
     check("entries['runtime.threads'] = threads.toString()" in source,
           "sample contracts capture the process CPU allocation")
+    check("output_layout.sample_dir must contain the '{sample}' placeholder" in source,
+          "run.nf requires sample-specific output roots")
+    check("output_layout.group_dir must contain the '{group}' placeholder" in source,
+          "run.nf requires group-specific output roots")
+    check("flattenedSampleOutputs" in source,
+          "run.nf rejects final-result filenames that are not sample-specific")
 
     for forbidden in (
         "alignment/bam",
@@ -179,8 +243,12 @@ def validate_run_nf() -> None:
           "Pooled peak paths come from group metadata")
     check("--contract-name \"${run_output.contract_name}\"" in source,
           "Post-processing discovers sample outputs through contracts")
-    check(source.count("saveAs: { ignored -> meta.output.root_dir }") == 4,
-          "Sample, pooled, and IDR publishing preserves configured root paths")
+    check(source.count("saveAs: { ignored -> meta.output.root_dir }") == 2,
+          "Control and treatment directory publishing preserves configured sample roots")
+    check(source.count("java.nio.file.Paths.get(filename.toString()).getFileName().toString()") == 2,
+          "Pooled and IDR publishing retain both filenames under the configured group root")
+    check(source.count('"${meta.output.root_dir}/${basename}"') == 2,
+          "Pooled and IDR saveAs closures return full configured relative paths")
     check("saveAs: { ignored -> run_output.postprocess_root }" in source,
           "Post-processing publishing preserves a nested configured root path")
 
@@ -225,6 +293,22 @@ def validate_scripts() -> None:
         subprocess.run(["bash", "-n", str(script)], check=True)
     check(True, f"bash -n accepts all {len(scripts)} shell scripts")
 
+    public_wrappers = [
+        path
+        for path in sorted(REPO.glob("script/**/*.sh"))
+        if path.name not in {"output_contract.sh", "get_fragmentLen.sh"}
+    ]
+    check(all(path.stat().st_mode & 0o111 for path in public_wrappers),
+          "All public shell wrappers have execute permission")
+    for wrapper in public_wrappers:
+        result = subprocess.run(
+            ["bash", str(wrapper), "--help"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        check(result.returncode == 0, f"{wrapper.relative_to(REPO)} accepts --help")
+
     active_sources = [RUN_NF]
     active_sources.extend(sorted(REPO.glob("script/**/*")))
     forbidden_machine_paths = re.compile(r"/(?:media|home|mnt|scratch|data)[A-Za-z0-9_./-]*")
@@ -245,6 +329,8 @@ def validate_scripts() -> None:
         "peak_calling/SEACR",
         "trimmed_reads",
         "post_processing/sample_results",
+        "hg38",
+        "GRCh38",
     ):
         check(forbidden not in shell_sources, f"Shell scripts do not embed the legacy layout '{forbidden}'")
 
@@ -254,6 +340,8 @@ def validate_scripts() -> None:
     check("reference.bowtie2_index" in run_cut_tag, "run_cut_tag.sh resolves references from the contract")
 
     named_interfaces = {
+        "script/main/run_cut_tag.sh": ("--contract", "--output-root"),
+        "script/main/run_fastqc.sh": ("--fastq", "--output-html"),
         "script/main/align_genome.sh": ("--output-bam", "--index-prefix"),
         "script/main/run_trimmomatic.sh": ("--r1-paired", "--adapters"),
         "script/main/run_picard_duplicates.sh": ("--sorted-bam", "--metrics"),
@@ -262,6 +350,13 @@ def validate_scripts() -> None:
         "script/main/convert_file.sh": ("--output-bedgraph", "--chrom-sizes"),
         "script/main/run_macs2.sh": ("--output-peak", "--genome-size"),
         "script/main/run_seacr.sh": ("--output-peak", "--sample-bedgraph"),
+        "script/main/run_homer.sh": ("--control-bam", "--output-peak"),
+        "script/main/run_spp.sh": ("--output-peak", "--output-summary"),
+        "script/main/run_peak_calling.sh": ("--peak-caller", "--output-peak"),
+        "script/main/run_spike_in.sh": ("--contract", "--output-root"),
+        "script/main/run_rose2.sh": ("--output-dir", "--genome"),
+        "script/main/run_coltron.sh": ("--output-dir", "--enhancer-file"),
+        "script/main/scaling_factor/align_spike-in_genome.sh": ("--output-bam", "--index-prefix"),
         "script/pooled_sample_processing/pooled_run_macs2.sh": ("--output-peak", "--replicate-bam"),
         "script/pooled_sample_processing/run_idr.sh": ("--output-summary", "--replicate-peak"),
         "script/post_processing/run_QC.sh": ("--contract-name", "--root-result-dir"),
@@ -281,10 +376,44 @@ def validate_scripts() -> None:
     check((REPO / "tests/write_fixture_contract.py").stat().st_mode & 0o111,
           "Fixture contract writer has execute permission")
 
+    with tempfile.TemporaryDirectory(prefix="cut-tag-contract-validation.") as temp_dir:
+        contract = Path(temp_dir) / "contract.tsv"
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "tests/write_fixture_contract.py"),
+                "--output", str(contract),
+                "--sample", "validation_sample",
+                "--role", "sample",
+                "--group", "validation_group",
+                "--replicate", "1",
+                "--peak-caller", "macs2",
+                "--ref-dir", str(REPO / "debug/stub/ref"),
+            ],
+            check=True,
+        )
+        entries = dict(
+            line.rstrip("\n").split("\t", 1)
+            for line in contract.read_text(encoding="utf-8").splitlines()
+        )
+        required_contract_keys = {
+            "runtime.threads",
+            "reference.adapters",
+            "reference.bowtie2_index",
+            "reference.target_bed",
+            "reference.chrom_sizes",
+            "reference.spikein_index",
+            "file.filtered_bam",
+            "file.macs2_peak",
+        }
+        check(required_contract_keys.issubset(entries),
+              "Executable fixture contract uses the production contract schema")
+
 
 def main() -> int:
     try:
         validate_csv()
+        validate_yaml_examples()
         validate_manifests()
         validate_config_contract()
         validate_run_nf()
