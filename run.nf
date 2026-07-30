@@ -736,7 +736,8 @@ process RUN_CONTROL {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
+        saveAs: { ignored -> meta.output.root_dir }
 
     input:
     tuple val(meta), path(reads)
@@ -799,7 +800,8 @@ process RUN_SAMPLE_WITH_CONTROL {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${samples_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
+        saveAs: { ignored -> meta.output.root_dir }
 
     input:
     tuple val(meta), path(reads), val(control_meta), path(control_bam), path(control_bedgraph)
@@ -862,7 +864,8 @@ process RUN_POOLED_MACS2 {
     tag "${meta.id}"
     label 'process_high'
 
-    publishDir "${params.outdir}/${pooled_publish_dir}", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${pooled_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
+        saveAs: { ignored -> meta.output.root_dir }
 
     input:
     tuple val(meta), val(replicate_meta), path(replicate_bams), path(control_bam)
@@ -898,7 +901,8 @@ process RUN_IDR {
     tag "${meta.id}"
     label 'process_medium'
 
-    publishDir "${params.outdir}/${idr_publish_dir}", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}/${idr_publish_dir}", mode: params.publish_dir_mode, overwrite: true,
+        saveAs: { ignored -> meta.output.root_dir }
 
     input:
     tuple val(meta), path(replicate_peaks), path(pooled_peak)
@@ -934,7 +938,8 @@ process RUN_POST_PROCESSING {
     tag 'all_samples'
     label 'process_medium'
 
-    publishDir "${params.outdir}", mode: params.publish_dir_mode, overwrite: true
+    publishDir "${params.outdir}", mode: params.publish_dir_mode, overwrite: true,
+        saveAs: { ignored -> run_output.postprocess_root }
 
     input:
     tuple val(sample_meta), path(sample_dirs)
