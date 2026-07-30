@@ -1,8 +1,8 @@
 # Stage 3 DSL2 runner
 
-`run.nf` is the orchestration layer for the CUT&Tag migration. Stage 3 accepts
-CSV or YAML sample metadata and converts configuration into an explicit output
-contract shared by Nextflow and the retained shell scripts.
+`run.nf` is the orchestration layer for the CUT&Tag migration. It accepts CSV
+or YAML sample metadata, resolves pipeline configuration, and writes a sample
+run manifest containing exact paths for the retained shell scripts.
 
 ## 1. Sample input
 
@@ -15,29 +15,32 @@ nextflow run run.nf \
   -resume
 ```
 
-Relative FASTQ paths in a CSV are resolved relative to the samplesheet parent.
-Absolute paths and URI paths such as `s3://...` are preserved. `.csv` and
-`.csv.gz` are accepted.
+Relative FASTQ paths are resolved relative to the samplesheet parent. Absolute
+paths and URI paths such as `s3://...` are preserved. `.csv` and `.csv.gz` are
+accepted.
 
 | Column | Required | Meaning |
 |---|---:|---|
 | `id` | yes | Unique filesystem-safe sample ID |
 | `role` | no | `control` or `sample`; default `sample` |
-| `group` | no | Biological replicate group; default `id` |
-| `replicate` | no | Positive integer unique within a treatment group |
-| `control_id` | treatment only | ID of the matching control |
+| `replicate_group` | no | Biological replicate group; default `id` |
+| `replicate_number` | no | Positive integer unique within a replicate group |
+| `control_id` | `role: sample` only | ID of the negative/background control |
 | `fastq_1` | yes | Read 1 FASTQ |
 | `fastq_2` | yes | Read 2 FASTQ |
 | `peak_caller` | no | `macs2` or `seacr` |
-| `is_tf` | no | Sample-level boolean override |
-| `skip_trimmed` | no | Skip Trimmomatic and use the raw FASTQs |
+| `is_transcription_factor` | no | Select transcription-factor MACS2 settings |
+| `skip_trimming` | no | Skip Trimmomatic and use input FASTQs directly |
 | `run_rose2` | no | Run optional ROSE2 branch for SEACR samples |
-| `spikein` | no | Run spike-in alignment/scaling |
-| `pool_replicates` | no | Include treatment in pooled MACS2 analysis |
+| `use_spike_in` | no | Run spike-in alignment and scaling |
+| `include_in_pooled_peak_calling` | no | Include the sample in pooled MACS2 analysis |
 
-Compatibility aliases remain supported: `sample`/`sample_name`, `sample_role`,
-`sample_group_name`, `rep`, `control`, `fastq1`/`r1`, `fastq2`/`r2`, and
-`peakcaller`.
+Compatibility aliases remain accepted for earlier samplesheets, including
+`group`, `replicate`, `is_tf`, `skip_trimmed`, `spikein`, and
+`pool_replicates`. New files should use the canonical columns above.
+
+A `control` record represents a negative or blank control used to correct
+background or non-specific binding. Non-control records remain `role: sample`.
 
 ### YAML
 
@@ -49,72 +52,86 @@ nextflow run run.nf \
 
 Do not supply both `--input` and a non-empty YAML `samples:` list.
 
-## 2. Output and reference configuration
+## 2. Pipeline configuration
 
 Stage 3 separates canonical defaults from run-specific overrides.
 
-| Canonical map in `nextflow.config` | Run override map | Purpose |
+| Defaults in `nextflow.config` | Run override map | Purpose |
 |---|---|---|
-| `output_layout_defaults` | `output_layout` | Folder structure and publish roots |
-| `output_naming_defaults` | `output_naming` | Filename templates |
-| `reference_defaults` | `reference` | Paths relative to `ref_dir` |
-| `runtime_defaults` | `runtime` | Genome/aligner tokens and numeric constants |
+| `output_directory_defaults` | `output_directories` | Result roots and internal directories |
+| `output_filename_template_defaults` | `output_filename_templates` | Filename-only templates |
+| `reference_asset_defaults` | `reference_assets` | Paths relative to `ref_dir` |
+| `analysis_defaults` | `analysis` | Genome ID and numeric analysis parameters |
 
 Override maps can be partial. Unknown keys, empty values, absolute output
 paths, traversal segments, unsafe identifiers, duplicate rendered outputs,
-missing sample/group identity tokens, and unresolved template placeholders
+missing sample/replicate-group identity tokens, and unresolved placeholders
 fail before sample tasks are scheduled.
 
-### Path scopes
+### Output-directory scopes
 
-All output-layout values are relative; their roots are:
-
-| Key group | Relative to |
+| Keys | Relative to |
 |---|---|
-| `samples_publish`, `pooled_publish`, `idr_publish`, `postprocess_root` | `params.outdir` |
-| `sample_dir` | `params.outdir/output_layout.samples_publish` |
-| `group_dir` | pooled or IDR publish root |
-| `fastqc`, `trimmed`, `bam`, `bedgraph`, `aligner_summary`, `duplicate_summary`, `macs2`, `seacr`, `rose2`, `qc_summary` | rendered sample directory |
-| `postprocess_samples`, `final_results` | rendered post-processing root |
-| `final_bam`, `final_cpm`, `final_macs2_peak`, `final_seacr_peak`, `final_aligner_qc`, `final_duplicate_qc`, `final_fastqc`, `final_fragment_length` | rendered final-results directory |
+| `sample_results_dir`, `pooled_results_dir`, `idr_results_dir`, `post_processing_dir` | `params.outdir` |
+| `sample_dir_template` | `params.outdir/output_directories.sample_results_dir` |
+| `replicate_group_dir_template` | pooled or IDR result root |
+| sample-level `*_dir` keys | rendered sample directory |
+| `post_processing_samples_dir`, `final_results_dir` | rendered post-processing directory |
+| final-result `*_dir` keys | rendered final-results directory |
 
-`reference` values are relative to `params.ref_dir`. Bowtie2 index values are
-prefixes and do not need to identify a single standalone file.
+Every directory key ends in `_dir`; directory templates end in `_dir_template`.
+The removed `final_peak` setting had no effect and is no longer exposed.
+
+### Reference assets
+
+`reference_assets` values are relative to `params.ref_dir`:
+
+```yaml
+reference_assets:
+  adapter_fasta: trimmomatic/adapters/NEBNext-PE.fa
+  bowtie2_index_prefix: bowtie2_idx/GRCh38
+  included_regions_bed: genome/GRCh38.primary.bed
+  chromosome_sizes: genome/GRCh38.chrom.sizes
+  spike_in_index_prefix: bowtie2_idx/ecoli
+```
+
+Bowtie2 index values are prefixes, not necessarily standalone files.
 
 ### Filename templates
 
 Templates are filenames only; `/` is rejected. Supported tokens are:
 
-- sample files: `{sample}`, `{genome}`, `{aligner}`, `{mapq}`,
-  `{alignment_stem}`
-- replicate-group files: `{group}`
-- `sample_dir`: `{sample}`, `{genome}`, `{aligner}`, `{mapq}`
-- `group_dir`: `{group}`
+- sample files: `{sample}`, `{genome_id}`, `{aligner}`, `{mapq}`,
+  `{alignment_stem}`;
+- replicate-group files: `{replicate_group}`;
+- `sample_dir_template`: sample-level tokens; and
+- `replicate_group_dir_template`: `{replicate_group}`.
+
+Bowtie2 is fixed in Stage 3. `{aligner}` is therefore a generated software
+label, not a user-selectable analysis option.
 
 Example partial override:
 
 ```yaml
-output_layout:
-  samples_publish: artifacts/sample_runs
-  sample_dir: sample-{sample}
-  bam: mapping/bam
-  bedgraph: tracks/bedgraph
-  macs2: peaks/macs2
+output_directories:
+  sample_results_dir: artifacts/sample_runs
+  sample_dir_template: "sample-{sample}"
+  bam_dir: mapping/bam
+  bedgraph_dir: tracks/bedgraph
+  macs2_dir: peaks/macs2
 
-output_naming:
-  contract: contract.tsv
-  alignment_stem: "{sample}.{genome}.{aligner}"
+output_filename_templates:
+  sample_manifest: sample-run-manifest.tsv
+  alignment_stem: "{sample}.{genome_id}.{aligner}"
   filtered_bam: "{alignment_stem}.q{mapq}.proper.bam"
   bedgraph: "{alignment_stem}.normalized.bedgraph"
 
-runtime:
-  genome: GRCh38
-  aligner: bowtie2
+analysis:
+  genome_id: GRCh38
   min_mapq: 10
 ```
 
-For CSV input, place these workflow-level fields in a parameter file and add
-`--input` on the command line:
+For CSV input:
 
 ```bash
 nextflow run run.nf \
@@ -122,47 +139,47 @@ nextflow run run.nf \
   --input config/run.example.csv
 ```
 
-## 3. Per-sample contract
+## 3. Sample run manifest
 
 Before invoking `run_cut_tag.sh`, each sample process writes the configured
-contract file. Representative entries are:
+sample run manifest. Representative entries are:
 
 ```text
-contract.schema        1
-sample.id              H3K27ac_rep1
-sample.role            sample
-runtime.genome         GRCh38
-runtime.threads        4
-reference.bowtie2_index /work/ref/bowtie2_idx/GRCh38
-file.filtered_bam      mapping/bam/H3K27ac_rep1.GRCh38.bowtie2.q10.proper.bam
-file.bedgraph          tracks/bedgraph/H3K27ac_rep1.GRCh38.bowtie2.normalized.bedgraph
+manifest.schema_version                 1
+sample.id                               H3K27ac_rep1
+sample.role                             sample
+sample.replicate_group                  H3K27ac
+sample.replicate_number                 1
+analysis.genome_id                      GRCh38
+software.aligner                        bowtie2
+execution.threads                       4
+reference_assets.bowtie2_index_prefix  /work/ref/bowtie2_idx/GRCh38
+file.filtered_bam                       mapping/bam/H3K27ac_rep1.GRCh38.bowtie2.q10.proper.bam
+file.bedgraph                           tracks/bedgraph/H3K27ac_rep1.GRCh38.bowtie2.normalized.bedgraph
 ```
 
-The actual file is two-column TSV. The shared
-`script/common/output_contract.sh` parser rejects missing keys and unsafe
-relative output paths. `run_cut_tag.sh` and post-processing consume that file;
-child scripts receive named, explicit input and output paths.
+The file is two-column TSV. `script/common/sample_manifest.sh` rejects missing
+keys and unsafe relative output paths. `run_cut_tag.sh` and post-processing
+consume the manifest; child wrappers receive explicit named input/output paths.
 
 ## 4. Dataflow logic
 
-1. `RUN_CONTROL` runs every control independently.
-2. Control output metadata resolves the configured filtered BAM and bedGraph.
-3. Treatments are keyed by `control_id` and use
-   `.combine(ch_control_files, by: 0)`. A treatment is schedulable only when its
-   own FASTQs and matching completed control files are available.
-4. Eligible completed MACS2 treatments are grouped by `group`, then sorted by
-   numeric `replicate` before pooled peak calling.
+1. `RUN_CONTROL` runs each negative/background control independently.
+2. Control metadata resolves the configured filtered BAM and bedGraph.
+3. `role: sample` records are keyed by `control_id` and combined with
+   `ch_control_files` using `.combine(..., by: 0)`. A sample becomes schedulable
+   only when its FASTQs and matching control files are available.
+4. Eligible completed MACS2 samples are grouped by `replicate_group` and sorted
+   numerically by `replicate_number`.
 5. `RUN_POOLED_MACS2` runs for groups with at least two replicates.
 6. `RUN_IDR` runs for groups with exactly two replicates.
-7. Control and treatment result directories are collected into one barrier for
-   `RUN_POST_PROCESSING`. Pooled/IDR and post-processing remain independent
-   downstream branches.
+7. Control and sample result directories are collected into a completion
+   barrier for `RUN_POST_PROCESSING`. Pooled/IDR and post-processing remain
+   independent downstream branches.
 
-Configured root paths are retained during publishing with `publishDir saveAs`
-closures. Sample tasks publish their result directories to the configured
-sample roots. Pooled and IDR tasks preserve each individual filename beneath
-the configured group root, so a peak and its summary cannot overwrite one
-another. Nested values such as `reports/postprocess` are not flattened.
+Configured root paths are preserved with `publishDir saveAs` closures. Pooled
+and IDR tasks preserve each output basename beneath the configured
+replicate-group directory.
 
 ## 5. Tests
 
@@ -172,22 +189,27 @@ another. Nested values such as `reports/postprocess` are not flattened.
 
 The command performs:
 
-1. manifest generation;
+1. expected-output manifest generation;
 2. static CSV/workflow/script validation;
-3. a non-Nextflow executable fixture smoke test;
+3. a direct executable fixture smoke test; and
 4. both formal nf-test cases when Nextflow and nf-test are installed.
 
 `tests/run_stub.nf.test` expects six tasks and 97 zero-byte process outputs.
-Contracts are non-empty and checked separately.
+Generated sample run manifests are non-empty and checked separately.
 
 `tests/run_actual.nf.test` executes all process `script:` blocks with fixture
 wrappers, expects 105 non-empty outputs, and verifies control provenance,
-replicate ordering, pooled inputs, IDR inputs, post-processing inputs, and
-absence of the legacy output tree.
+replicate order, pooled analysis, IDR, and post-processing.
 
-## 6. Biological run requirements
+Formal commands:
 
-Replace example FASTQ paths, configure reference assets, and provide all tools
-called by the shell wrappers. Formal module-level biological assertions are
-outside Stage 3 because the repository does not yet contain a complete tiny
-reference bundle or per-process containers.
+```bash
+NXF_SYNTAX_PARSER=v2 nextflow run run.nf \
+  -profile test_stub -stub-run --outdir test_stub_results
+
+NXF_SYNTAX_PARSER=v2 nextflow run run.nf \
+  -profile test_actual --outdir test_actual_results
+
+NXF_SYNTAX_PARSER=v2 nf-test test \
+  tests/run_stub.nf.test tests/run_actual.nf.test
+```

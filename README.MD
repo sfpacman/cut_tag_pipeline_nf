@@ -1,9 +1,13 @@
 # CUT&Tag pipeline — Nextflow DSL2 migration
 
 This repository contains the **Stage 3** DSL2 runner in [`run.nf`](run.nf).
-Stage 3 keeps the original control/treatment/replicate execution model and adds
-one configurable contract for output directories, filenames, reference paths,
-and runtime genome tokens.
+It preserves the control/sample/replicate execution model while making output
+folders, filename templates, reference assets, and analysis parameters
+configuration-driven.
+
+A `control` record represents a negative or blank control used to correct
+background or non-specific binding. Non-control records intentionally keep
+`role: sample`.
 
 ## Input modes
 
@@ -24,27 +28,31 @@ nextflow run run.nf \
   -resume
 ```
 
-CSV and YAML records are normalized by the same validation function. A
-treatment is released only after the control named by its `control_id` has
-produced the required BAM and bedGraph.
+CSV and YAML records are normalized by the same validation function. A sample
+is released only after the control named by its `control_id` has produced the
+required BAM and bedGraph.
 
-## Configurable output contract
+## Resolved pipeline configuration
 
-Legacy-compatible defaults are declared once in [`nextflow.config`](nextflow.config):
+Canonical defaults are declared once in [`nextflow.config`](nextflow.config):
 
-- `output_layout_defaults`
-- `output_naming_defaults`
-- `reference_defaults`
-- `runtime_defaults`
+- `output_directory_defaults`
+- `output_filename_template_defaults`
+- `reference_asset_defaults`
+- `analysis_defaults`
 
-A run can supply partial override maps named `output_layout`, `output_naming`,
-`reference`, and `runtime`. `run.nf` merges and validates those maps, renders
-all paths once, and writes a non-empty contract file into every sample output
-directory. Shell wrappers read exact `file.*` and `reference.*` values from that
-contract rather than reconstructing filenames.
+A run can supply partial override maps named:
 
-For CSV input, combine a samplesheet with an output-configuration parameter
-file:
+- `output_directories`
+- `output_filename_templates`
+- `reference_assets`
+- `analysis`
+
+`run.nf` merges and validates these maps before creating sample tasks. It then
+renders exact sample and replicate-group paths. The Bowtie2 executable is fixed
+in Stage 3; `analysis` does not expose a misleading aligner selector.
+
+For CSV input, combine a samplesheet with a workflow-level parameter file:
 
 ```bash
 nextflow run run.nf \
@@ -53,48 +61,63 @@ nextflow run run.nf \
   --outdir results
 ```
 
-See [`RUN_DSL2.md`](RUN_DSL2.md) for the complete path scopes, allowed template
-tokens, and dataflow description.
+## Sample run manifest
+
+Each sample output directory contains a generated two-column TSV named
+`sample-run-manifest.tsv` by default. It records:
+
+- sample identity, role, replicate group, and replicate number;
+- analysis values and execution threads;
+- resolved reference-asset paths;
+- logical output directories; and
+- exact relative output filenames.
+
+The shell wrappers read this manifest instead of rebuilding paths from hidden
+folder conventions.
 
 ## Tests
 
 ```bash
-# Static contract audit and executable fixture integration test.
+# Static validation plus the executable fixture integration test.
 ./tests/run_tests.sh
 
-# Require Nextflow and nf-test rather than allowing a documented skip.
+# Require Nextflow and nf-test rather than accepting a documented skip.
 REQUIRE_NF_TEST=true ./tests/run_tests.sh
 ```
 
-The two formal tests are:
+The formal workflow tests are:
 
 ```bash
 NXF_SYNTAX_PARSER=v2 nf-test test tests/run_stub.nf.test
 NXF_SYNTAX_PARSER=v2 nf-test test tests/run_actual.nf.test
 ```
 
-Both use a deliberately non-default layout (`mapping/bam`, `peaks/macs2`,
-`testref`, and custom filenames). The stub test checks 97 zero-byte process
-outputs; the non-stub orchestration test checks 105 non-empty outputs and
+Both use a deliberately custom configuration (`mapping/bam`, `peaks/macs2`,
+`testref`, and custom filenames). The stub test verifies 97 zero-byte expected
+outputs. The non-stub fixture test verifies 105 non-empty expected outputs and
 control/replicate provenance.
 
-## Software and biological-run boundary
+## Terminology decisions
 
-The retained shell wrappers call FastQC, Trimmomatic, Bowtie2, samtools,
-Picard, deepTools, bedtools, MACS2, SEACR, IDR, R, and optional ROSE2/Coltron
+The terminology cleanup is documented in [`TERMINOLOGY.md`](TERMINOLOGY.md).
+In particular:
+
+- `role: sample` is retained;
+- `role: control` means negative/background control;
+- existing BAM-stage keys such as `raw_bam`, `rmdup_bam`, and `filtered_bam`
+  are intentionally unchanged; and
+- “manifest” is used for generated metadata or expected-output path lists,
+  while “configuration” is used for user settings.
+
+## Biological-run boundary
+
+The retained wrappers call FastQC, Trimmomatic, Bowtie2, samtools, Picard,
+deepTools, bedtools, MACS2, SEACR, IDR, R, and optional ROSE2/Coltron
 components. The legacy [`conda_env_no_build.yml`](conda_env_no_build.yml) is not
-a complete reproducible lock for all of those programs. A biological run also
-requires a complete adapter/reference bundle configured through `ref_dir` and
-the `reference` map.
+a complete reproducible lock for all programs. A biological run also requires
+a complete adapter/reference bundle configured through `ref_dir` and
+`reference_assets`.
 
-Stage 3 validates orchestration and interfaces. The next nf-core-oriented step
-is to split the monolithic sample wrapper into atomic modules with containers,
-software-version channels, schema validation, nf-test module cases, and
-MultiQC integration.
-
-## Background
-
-The original implementation was based on the
-[CUT&Tag Data Processing and Analysis Tutorial](https://yezhengstat.github.io/CUTTag_tutorial/index.html).
-The previous prototype remains under `debug/`; use `run.nf` for the DSL2
-migration.
+The next nf-core-oriented step is to split the monolithic sample wrapper into
+atomic modules with containers, software-version channels, schema validation,
+nf-test module cases, and MultiQC integration.

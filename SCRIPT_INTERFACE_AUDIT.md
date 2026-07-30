@@ -1,78 +1,58 @@
-# Stage 3 script-interface audit
+# Stage 3 shell-interface audit
 
-Generated: 2026-07-29
-
-## Audit objective
-
-The Stage 2 workflow and scripts independently reconstructed output paths from
-sample names, `hg38`, `bowtie2`, and fixed directory fragments. Stage 3 changes
-the ownership model:
+Stage 3 uses this direction of control:
 
 ```text
-configuration -> run.nf renders exact paths -> sample contract / named options
-              -> shell scripts write only to supplied outputs
+configuration -> run.nf renders exact paths -> sample run manifest / named options
+              -> shell wrappers write only the requested outputs
 ```
 
-`script/common/output_contract.sh` is the only shared contract parser. It
-requires keys, validates relative output paths, creates parent directories, and
-normalizes booleans.
+`script/common/sample_manifest.sh` is the shared parser for generated
+per-sample metadata. Generic helpers such as `safe_relative_path`,
+`ensure_parent_dir`, and `is_true` no longer carry manifest-specific names.
 
-## Main sample-processing scripts
+## Active sample path
 
-| Script | Stage 3 interface | Path/reference behavior |
+| Script | Interface | Path/reference behavior |
 |---|---|---|
-| `run_cut_tag.sh` | Named options including `--output-root`, `--contract`, and control paths | Reads all `file.*`, `dir.*`, `reference.*`, and runtime values from the TSV contract |
-| `run_fastqc.sh` | `--fastq`, `--output-html` | Runs FastQC in a temporary directory and moves the single HTML report to the exact output |
-| `run_trimmomatic.sh` | Explicit raw reads, four trimmed outputs, adapters, threads | Does not derive a trimmed-read directory or adapter location |
-| `align_genome.sh` | Explicit index prefix, target BED, FASTQs, BAM, depth, log, threads | No genome name, index path, BAM name, or log directory is embedded |
-| `run_picard_duplicates.sh` | Explicit input BAM, sorted BAM, deduplicated BAM, metrics | No sample/output naming logic |
-| `get_CPM.sh` | Explicit BAM, bigWig, effective genome size | Effective genome size is supplied by the contract |
-| `filter_bam.sh` | Explicit input/output BAMs, BAI, MAPQ, threads | No fixed MAPQ suffix or BAM directory |
-| `convert_file.sh` | Explicit BAM, bedGraph, scale-factor file, chromosome sizes | No fixed genome or bedGraph naming |
-| `run_macs2.sh` | Explicit treatment/control BAMs, peak files, summary, genome size, TF mode | MACS2 temporary names remain internal and are copied to configured outputs |
-| `run_seacr.sh` | Explicit sample/control bedGraphs and output peak | SEACR temporary prefix remains internal |
-| `run_homer.sh` | Explicit sample/control BAMs and output peak | HOMER tag directories and intermediate peak files remain temporary and are removed on exit |
-| `run_spp.sh` | Explicit sample/control BAMs, output peak, plot, summary, threads, FDR, and maximum peaks | SPP writes a temporary gzipped narrowPeak and the wrapper materializes the exact configured compressed or uncompressed destination |
-| `run_rose2.sh` | Explicit BAM, peak, output directory, genome | Optional branch receives its directory and genome token |
-| `run_coltron.sh` | Explicit enhancer file, BAM, output directory, name, genome | Retained optional wrapper; no machine path |
-| `run_peak_calling.sh` | Named dispatcher arguments | Retained compatibility dispatcher; delegates exact outputs to MACS2/SEACR wrappers |
-| `run_spike_in.sh` | Named FASTQs, index prefix, BAM/depth/log outputs, threads | Retained compatibility wrapper; no `/media/...` E. coli index |
-| `scaling_factor/align_spike-in_genome.sh` | Explicit index prefix, FASTQs, BAM/depth/log outputs, threads | No hard-coded spike-in reference or output schema |
+| `run_cut_tag.sh` | Named options including `--output-root`, `--sample-manifest`, and control paths | Reads `file.*`, `dir.*`, `reference_assets.*`, `analysis.*`, `software.*`, and `execution.*` values from the sample run manifest |
+| `run_fastqc.sh` | FASTQ and explicit HTML output | Does not derive a FastQC directory |
+| `run_trimmomatic.sh` | FASTQs, four explicit outputs, `--adapter-fasta`, threads | Adapter FASTA is supplied explicitly |
+| `align_genome.sh` | Index prefix, included-regions BED, FASTQs, BAM/depth/log outputs, threads | Contains no genome or machine path |
+| `run_picard_duplicates.sh` | Input BAM, sorted BAM, deduplicated BAM, metrics | Writes only requested files |
+| `filter_bam.sh` | Input/output BAMs, BAI, MAPQ, threads | MAPQ and all destinations are explicit |
+| `get_CPM.sh` | BAM, bigWig, effective genome size | Effective genome size is supplied by analysis configuration |
+| `convert_file.sh` | BAM, bedGraph, scale-factor file, chromosome sizes | Chromosome sizes are explicit |
+| `run_macs2.sh` | Sample/control BAMs, peak/sorted peak/summary, TF flag, genome size | No output directory or genome label is inferred |
+| `run_seacr.sh` | Sample/control bedGraphs and exact peak output | No sample-name-based path reconstruction |
+| `run_spike_in.sh` | FASTQs, output root, sample run manifest | Reads the spike-in index prefix and output paths from the manifest |
 
-## Replicate and post-processing scripts
+## Optional and retained wrappers
 
-| Script | Stage 3 interface | Contract behavior |
-|---|---|---|
-| `pooled_run_macs2.sh` | Repeated `--replicate-bam`, explicit control, peak, summary, genome size | Replicate order is supplied by the sorted Nextflow channel |
-| `run_idr.sh` | Two repeated `--replicate-peak` values plus pooled/output paths and threshold | No group-directory or output-name reconstruction |
-| `post_processing/run_QC.sh` | Sample-results root, contract filename, common/QC script directories | Reads each sample contract to find BAM, peak, logs, scale factor, fragment/QC outputs |
-| `post_processing/symlink_final_result.sh` | Explicit final destinations plus sample-results root and contract filename | Copies/links exact contract outputs into configured final directories |
+| Script | Interface |
+|---|---|
+| `run_peak_calling.sh` | Explicit dispatcher for MACS2 or SEACR paths |
+| `run_homer.sh` | Sample/control BAMs, explicit peak output, genome value |
+| `run_spp.sh` | Sample/control BAMs, explicit peak/summary outputs |
+| `run_rose2.sh` | BAM, peak, output directory, genome value |
+| `run_coltron.sh` | BAM, enhancer file, output directory/name, genome value |
+| `scaling_factor/align_spike-in_genome.sh` | Index prefix, FASTQs, BAM/depth/log outputs, threads |
 
-## Repository audit results
+## Pooled and post-processing wrappers
 
-- No active `.sh`, `.R`, or `run.nf` source contains `/media/`, `/home/`, or
-  another machine-specific data path.
-- No active shell script embeds the legacy `alignment/bam`, `alignment/bed`,
-  `trimmed_reads`, `peak_calling/macs2`, or
-  `post_processing/sample_results` layout.
-- `run.nf` contains no `hg38`, `GRCh38`, legacy output directory, or literal
-  sample-output reconstruction. Legacy-compatible values exist only in the
-  canonical default maps in `nextflow.config`.
-- Sample and group roots must contain `{sample}` and `{group}` respectively;
-  final-result filenames must remain sample-specific, and duplicate rendered
-  sample/group paths are rejected before tasks are scheduled.
-- Directory outputs and individual pooled/IDR files use separate `publishDir
-  saveAs` policies, preventing multi-file group outputs from being collapsed
-  onto one destination.
-- The QC output column names are genome-agnostic.
-- All 30 shell scripts in `script/` and `tests/` pass `bash -n`.
-- Twenty-one wrapper calls made by `run.nf`, `run_cut_tag.sh`,
-  `run_peak_calling.sh`, and `run_spike_in.sh` are checked against the named
-  options accepted by the target script.
+| Script | Interface |
+|---|---|
+| `pooled_run_macs2.sh` | Repeated replicate BAM options, control BAM, exact peak/summary outputs, genome size |
+| `run_idr.sh` | Repeated replicate peaks, pooled peak, exact peak/summary outputs, threshold |
+| `post_processing/run_QC.sh` | Sample-results root, sample-manifest filename, common/QC script directories |
+| `post_processing/symlink_final_result.sh` | Explicit final destinations plus sample-results root and sample-manifest filename |
 
-## Deliberately retained boundaries
+## Audit invariants
 
-Tool-specific temporary filenames are still local implementation details inside
-individual wrappers. They are not published contracts. The wrappers remain
-monolithic and do not yet provide nf-core module `versions.yml` outputs,
-containers, or isolated module tests; those are subsequent migration work.
+- no executable shell script contains a machine-specific absolute reference;
+- no active shell script embeds the legacy sample output tree;
+- every public wrapper accepts named options and `--help`;
+- caller options are checked against each target parser;
+- all output parent directories are created from explicit destinations; and
+- `role: sample` and the existing BAM-stage keys remain unchanged by the
+  terminology cleanup.
