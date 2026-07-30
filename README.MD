@@ -1,171 +1,100 @@
-Cut and Tag Pipeline
-==============
+# CUT&Tag pipeline — Nextflow DSL2 migration
 
+This repository contains the **Stage 3** DSL2 runner in [`run.nf`](run.nf).
+Stage 3 keeps the original control/treatment/replicate execution model and adds
+one configurable contract for output directories, filenames, reference paths,
+and runtime genome tokens.
 
-# Nextflow DSL2 migration
+## Input modes
 
-The stage-two runner is [`run.nf`](run.nf). It accepts either an nf-core-style
-CSV samplesheet through `--input` or the existing YAML `samples:` list through
-`-params-file`. Both inputs use the same control, treatment, replicate, and
-output validation logic.
-
-CSV example:
+Use either a CSV samplesheet:
 
 ```bash
 nextflow run run.nf \
   --input config/run.example.csv \
+  --outdir results \
+  -resume
+```
+
+or a YAML parameter file containing `samples:`:
+
+```bash
+nextflow run run.nf \
+  -params-file config/run.example.yaml \
+  -resume
+```
+
+CSV and YAML records are normalized by the same validation function. A
+treatment is released only after the control named by its `control_id` has
+produced the required BAM and bedGraph.
+
+## Configurable output contract
+
+Legacy-compatible defaults are declared once in [`nextflow.config`](nextflow.config):
+
+- `output_layout_defaults`
+- `output_naming_defaults`
+- `reference_defaults`
+- `runtime_defaults`
+
+A run can supply partial override maps named `output_layout`, `output_naming`,
+`reference`, and `runtime`. `run.nf` merges and validates those maps, renders
+all paths once, and writes a non-empty contract file into every sample output
+directory. Shell wrappers read exact `file.*` and `reference.*` values from that
+contract rather than reconstructing filenames.
+
+For CSV input, combine a samplesheet with an output-configuration parameter
+file:
+
+```bash
+nextflow run run.nf \
+  -params-file config/output.custom.example.yaml \
+  --input config/run.example.csv \
   --outdir results
 ```
 
-Tool-free logic/output test:
+See [`RUN_DSL2.md`](RUN_DSL2.md) for the complete path scopes, allowed template
+tokens, and dataflow description.
+
+## Tests
 
 ```bash
-nf-test test tests/run_stub.nf.test
+# Static contract audit and executable fixture integration test.
+./tests/run_tests.sh
+
+# Require Nextflow and nf-test rather than allowing a documented skip.
+REQUIRE_NF_TEST=true ./tests/run_tests.sh
 ```
 
-Non-stub orchestration integration test:
+The two formal tests are:
 
 ```bash
-nf-test test tests/run_actual.nf.test
+NXF_SYNTAX_PARSER=v2 nf-test test tests/run_stub.nf.test
+NXF_SYNTAX_PARSER=v2 nf-test test tests/run_actual.nf.test
 ```
 
-Run both with `tests/run_tests.sh`. See [`RUN_DSL2.md`](RUN_DSL2.md),
-[`tests/README.md`](tests/README.md), and [`TEST_VALIDATION.md`](TEST_VALIDATION.md)
-for the samplesheet contract, test boundaries, completed checks, and biological
-run limitations.
+Both use a deliberately non-default layout (`mapping/bam`, `peaks/macs2`,
+`testref`, and custom filenames). The stub test checks 97 zero-byte process
+outputs; the non-stub orchestration test checks 105 non-empty outputs and
+control/replicate provenance.
 
-# Background
-This Cut and Tag Pipline based on
+## Software and biological-run boundary
 
-[CUT&Tag Data Processing and Analysis Tutorial](https://yezhengstat.github.io/CUTTag_tutorial/index.html) from _Ye_ _Zheng_ _el._ _al.
-# Prerequisites
+The retained shell wrappers call FastQC, Trimmomatic, Bowtie2, samtools,
+Picard, deepTools, bedtools, MACS2, SEACR, IDR, R, and optional ROSE2/Coltron
+components. The legacy [`conda_env_no_build.yml`](conda_env_no_build.yml) is not
+a complete reproducible lock for all of those programs. A biological run also
+requires a complete adapter/reference bundle configured through `ref_dir` and
+the `reference` map.
 
-conda is used to mange software used in this pipeline.  For further information, please consult https://docs.anaconda.com/anaconda/install/linux-aarch64/.
+Stage 3 validates orchestration and interfaces. The next nf-core-oriented step
+is to split the monolithic sample wrapper into atomic modules with containers,
+software-version channels, schema validation, nf-test module cases, and
+MultiQC integration.
 
-Included in this repository is the legacy `conda_env_no_build.yml` export. It does not yet contain every dependency used by the DSL2 wrappers; see `RUN_DSL2.md`.
+## Background
 
-# Installation
-
-1. Clone the repo
-   ```sh
-   git clone
-   ```
-2. Create the legacy Conda environment (additional dependencies are still required)
-   ```sh
-   conda env create -f conda_env_no_build.yml
-   ```
-Complete the missing software and reference assets described in `RUN_DSL2.md` before a biological run.
-
-
-
-
-# Legacy Nextflow prototype
-The previous CSV prototype remains under `debug/`; use `run.nf` for the DSL2 migration.
-
-# Bash
-
-Example bash script can be found in ```example``` folder
-
-## Core
-use ```script/main/run_cut_tag.sh``` to run cut and tag pipeline.
-
-### Input
-The script takes the following arguments:
-
-* raw_fastq1
-* raw_fastq2
-* out_dir
-* sample_name
-* script_dir
-* ref_dir
-* skip_trimmed
-* no_rose2
-* no_spikein
-* peak_caller ( seacr or macs2 )
-* ctrl_bedgraph
-* ctrl_bam
-* is_tf (optional; defaults to false)
-
-```bash
-
-bash script/main/run_cut_tag.sh "$fastq_1" "$fastq_2" "${out_dir}/${sample_name}" "$sample_name" "$script_dir" "$ref_dir" false true true macs2 "$ctrl_bedgraph" "$ctrl_bam" false
-
-```
-## Post-processing
-### Run QC
-
-```
-bash script/post_processing/run_QC.sh script/post_processing/QC $out_dir
-```
-### Organize all outputs
-
-#### Input
-* out_dir: directory where the pipeline output directory is
-* final_result: path where organized data folder should be
-```
-bash $script_folder/symlink_final_result.sh $out_dir $final_result
-```
-## Output
-Single sample output
-```
-Sample_folder
-├── alignment
-│   ├── bam
-│   └── bed
-├── fastqc
-├── peak_calling
-├── QC_summary
-└──trimmed_reads
-```
-
-Organized data output
-```
-final_results
-├── bam
-├── cpm
-├── fastqc
-├── frag_legnth
-├── Sample_run_frip_score_summary.txt
-├── Sample_run_QC_summary.csv
-├── peak
-└── QC
-```
-
-**Note**: all reference files should be downloaded to ref folder
-* NEB Ultra II Kit  is obtained from
-https://www.neb.com/faqs/2021/01/15/what-sequences-need-to-be-trimmed-for-nebnext-libraries-that-are-sequenced-on-an-illumina-instrument
-(If you use other library prep kit other than NEB, you need to obtain adapter sequence from the vendor)
-* Bowtie2 genome ref should be downloaded into ref folder. We use the no alternative set.
-https://bowtie-bio.sourceforge.net/bowtie2/manual.shtml#indexing-a-reference-genome
-* E. coli genome ref should be downloaded into ref folder if you use E. coli spike-in
-
-## Pooled Peak calling
-Inspired by ChIP-seq ENCODE 3 pipeline, replicated BAM files are combined for peak calling using MACS2. IDR is then applied to assess the reproducibility of the pooled peak sets.
-
-### Run MACS2
-The script takes the following arguments:
-* out_sample : output sample name with path (e.g. out_folder/Sample1_pooled)
-* control_bam
-* sample_repX_bam : bam files for reach replicates
-
-
-```bash
-bash script/pooled_sample_processing/pooled_run_macs2.sh $out_sample $control_bam $sample_rep1_bam $sample_repX_bam
-```
-### Run IDR
-The script accept only two replicates peak sets and run by using the following argument.
-
-* rep1
-* rep2
-* pool_peak
-* Idr_output_folder
-
-
-```bash
-bash script/pooled_sample_processing/run_idr.sh $rep1 $rep2 $pooled_peak $idr_output
-```
-
-
-
-
-
+The original implementation was based on the
+[CUT&Tag Data Processing and Analysis Tutorial](https://yezhengstat.github.io/CUTTag_tutorial/index.html).
+The previous prototype remains under `debug/`; use `run.nf` for the DSL2
+migration.

@@ -1,0 +1,59 @@
+---
+# Workflow-level settings that can accompany a CSV samplesheet:
+# nextflow run run.nf -params-file config/output.custom.example.yaml \
+#   --input config/run.example.csv --outdir results
+
+output_layout:
+  samples_publish: artifacts/sample_runs
+  pooled_publish: artifacts/pooled_runs
+  idr_publish: artifacts/idr_runs
+  postprocess_root: reports/postprocess
+  postprocess_samples: staged_samples
+  final_results: deliverables
+  sample_dir: sample-{sample}
+  group_dir: group-{group}
+  fastqc: quality/fastqc
+  trimmed: reads/trimmed
+  bam: mapping/bam
+  bedgraph: tracks/bedgraph
+  aligner_summary: quality/alignment
+  duplicate_summary: quality/duplicates
+  macs2: peaks/macs2
+  seacr: peaks/seacr
+  rose2: peaks/rose2
+  qc_summary: quality/summary
+  final_bam: files/bam
+  final_cpm: files/cpm
+  final_peak: files/peaks
+  final_macs2_peak: files/peaks/macs2
+  final_seacr_peak: files/peaks/seacr
+  final_aligner_qc: quality/alignment
+  final_duplicate_qc: quality/duplicates
+  final_fastqc: quality/fastqc
+  final_fragment_length: quality/fragments
+
+output_naming:
+  contract: contract.tsv
+  alignment_stem: "{sample}.{genome}.{aligner}"
+  filtered_bam: "{alignment_stem}.q{mapq}.proper.bam"
+  filtered_bai: "{alignment_stem}.q{mapq}.proper.bam.bai"
+  bedgraph: "{alignment_stem}.normalized.bedgraph"
+  macs2_peak: "{sample}.{genome}.peaks.narrowPeak"
+  pooled_peak: "{group}.pooled.narrowPeak"
+  idr_peak: "{group}.idr.narrowPeak"
+
+reference:
+  adapters: trimmomatic/adapters/NEBNext-PE.fa
+  bowtie2_index: bowtie2_idx/GRCh38
+  target_bed: genome/GRCh38.primary.bed
+  chrom_sizes: genome/GRCh38.chrom.sizes
+  spikein_index: bowtie2_idx/ecoli
+
+runtime:
+  genome: GRCh38
+  aligner: bowtie2
+  min_mapq: 10
+  effective_genome_size: 2913022398
+  macs2_genome_size: hs
+  idr_threshold: "0.05"
+  rose2_genome: HG38
