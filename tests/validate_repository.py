@@ -410,6 +410,21 @@ def validate_pipeline_config() -> None:
           "User analysis settings do not pretend to select an aligner")
     check("version         = '0.3.1dev'" in source, "Nextflow manifest identifies Stage 3")
 
+    effective_size_match = re.search(
+        r"(?m)^\s*effective_genome_size\s*:\s*([0-9]+)\s*,?\s*$",
+        source,
+    )
+    check(effective_size_match is not None, "Default effective genome size is an integer literal")
+    effective_size = int(effective_size_match.group(1))
+    check(
+        effective_size > 2_147_483_647,
+        "Validation fixture exercises an effective genome size above the 32-bit limit",
+    )
+    check(
+        effective_size <= 9_223_372_036_854_775_807,
+        "Default effective genome size fits the signed 64-bit parser",
+    )
+
 
 def validate_run_nf() -> None:
     source = RUN_NF.read_text(encoding="utf-8")
@@ -426,6 +441,10 @@ def validate_run_nf() -> None:
 
     check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into row maps")
     check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML share sample normalization")
+    check("candidate.toString().toLong()" in source,
+          "Integer configuration values use a signed 64-bit parser")
+    check(".toInteger()" not in source,
+          "run.nf does not narrow effective genome sizes to 32 bits")
     check("mergeConfigSection" in source, "run.nf merges default and per-run configuration sections")
     check("resolvePipelineConfig" in source, "run.nf resolves a validated pipeline configuration")
     check("params.output_directory_defaults" in source, "run.nf reads output directory defaults")
@@ -540,6 +559,120 @@ def validate_nf_tests() -> None:
         check(deprecated not in actual_test.lower(), f"Integration nf-test omits deprecated term '{deprecated}'")
 
 
+def validate_alignment_wrapper() -> None:
+    """Exercise align_genome.sh with fake tools and whitespace-containing paths."""
+
+    with tempfile.TemporaryDirectory(prefix="cut-tag-alignment-helper.") as temp_dir:
+        temp_path = Path(temp_dir)
+        fake_bin = temp_path / "fake bin"
+        fake_bin.mkdir()
+
+        fake_bowtie2 = fake_bin / "bowtie2"
+        fake_bowtie2.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+printf 'fixture bowtie2 log\\n' >&2
+printf '@HD\\tVN:1.6\\n'
+printf 'read1\\t99\\tchr1\\t1\\t60\\t50M\\t=\\t51\\t100\\tA\\tI\\n'
+printf 'read1\\t147\\tchr1\\t51\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+""",
+            encoding="utf-8",
+        )
+        fake_bowtie2.chmod(0o755)
+
+        fake_samtools = fake_bin / "samtools"
+        fake_samtools.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -eq 7 && "$1" == view && "$2" == -1 && "$3" == -F &&
+      "$4" == 0x04 && "$5" == -b && "$6" == -S && "$7" == /dev/stdin ]]; then
+    cat >/dev/null
+    printf 'raw-bam\\n'
+    exit 0
+fi
+
+if [[ "$#" -eq 7 && "$1" == view && "$2" == -b && "$3" == -L &&
+      "$4" == "${EXPECTED_BED}" && "$5" == -o &&
+      "$7" == "${EXPECTED_OUTPUT_BAM}" ]]; then
+    printf 'filtered-bam\\n' > "$6"
+    exit 0
+fi
+
+if [[ "$#" -eq 4 && "$1" == view && "$2" == -F && "$3" == 0x04 &&
+      "$4" == "${EXPECTED_OUTPUT_BAM}" ]]; then
+    printf 'read1\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t51\\t100\\tA\\tI\\n'
+    printf 'read2\\t0\\tchr1\\t51\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+    exit 0
+fi
+
+printf 'Unexpected samtools arguments:' >&2
+printf ' <%s>' "$@" >&2
+printf '\\n' >&2
+exit 64
+""",
+            encoding="utf-8",
+        )
+        fake_samtools.chmod(0o755)
+
+        input_dir = temp_path / "input files"
+        input_dir.mkdir()
+        fastq_1 = input_dir / "read 1.fastq.gz"
+        fastq_2 = input_dir / "read 2.fastq.gz"
+        included_regions = input_dir / "included regions.bed"
+        fastq_1.write_text("fixture read 1\n", encoding="utf-8")
+        fastq_2.write_text("fixture read 2\n", encoding="utf-8")
+        included_regions.write_text("chr1\t0\t1000\n", encoding="utf-8")
+
+        output_dir = temp_path / "output files"
+        output_bam = output_dir / "filtered alignment.bam"
+        sequence_depth = output_dir / "sequence depth.txt"
+        log_file = output_dir / "aligner log.txt"
+
+        environment = os.environ.copy()
+        environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+        environment["EXPECTED_BED"] = str(included_regions)
+        environment["EXPECTED_OUTPUT_BAM"] = str(output_bam)
+
+        subprocess.run(
+            [
+                "bash",
+                str(REPO / "script/main/align_genome.sh"),
+                "--index-prefix",
+                str(input_dir / "index prefix"),
+                "--included-regions-bed",
+                str(included_regions),
+                "--fastq1",
+                str(fastq_1),
+                "--fastq2",
+                str(fastq_2),
+                "--output-bam",
+                str(output_bam),
+                "--sequence-depth",
+                str(sequence_depth),
+                "--log",
+                str(log_file),
+                "--threads",
+                "3",
+            ],
+            check=True,
+            env=environment,
+        )
+
+        check(
+            output_bam.read_text(encoding="utf-8") == "filtered-bam\n",
+            "Alignment helper requests BAM for the included-region filtering step",
+        )
+        check(
+            sequence_depth.read_text(encoding="utf-8") == "2\n",
+            "Alignment helper records unique mapped read names after filtering",
+        )
+        check(
+            log_file.read_text(encoding="utf-8") == "fixture bowtie2 log\n",
+            "Alignment helper preserves the explicit aligner log destination",
+        )
+
+
 def validate_scripts() -> None:
     scripts = sorted(set(REPO.glob("script/**/*.sh")) | set(REPO.glob("tests/**/*.sh")))
     check(bool(scripts), "Shell-script inventory is non-empty")
@@ -606,6 +739,8 @@ printf 'read4\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t-150\\tA\\tI\\n'
             output_file.read_text(encoding="utf-8") == "100\t1\n150\t1\n",
             "Fragment-length helper handles named paths and paired-fragment counts",
         )
+
+    validate_alignment_wrapper()
 
     active_sources = [RUN_NF, NEXTFLOW_CONFIG]
     active_sources.extend(sorted(REPO.glob("script/**/*")))

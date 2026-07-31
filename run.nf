@@ -37,7 +37,8 @@ def parseInteger(value, defaultValue, fieldName, minimum) {
     def candidate = value == null || value.toString().trim().isEmpty() ? defaultValue : value
     def parsed = null
     try {
-        parsed = candidate.toString().toInteger()
+        // Effective genome sizes can exceed Java's signed 32-bit integer range.
+        parsed = candidate.toString().toLong()
     }
     catch (Exception ignored) {
         throw new IllegalArgumentException("${fieldName} must be an integer; received '${value}'")
