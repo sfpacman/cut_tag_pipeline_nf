@@ -59,7 +59,9 @@ for sample_dir in "${sample_dirs[@]}"; do
     done
 
     ensure_parent_dir "${fragment_length}"
-    bash "${qc_script_dir}/get_fragmentLen.sh" "${raw_bam}" "${fragment_length}"
+    bash "${qc_script_dir}/get_fragmentLen.sh" \
+        --bam "${raw_bam}" \
+        --output "${fragment_length}"
 
     case "${peak_caller}" in
         macs2)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import os
 import re
 import subprocess
 import sys
@@ -43,6 +44,132 @@ def is_safe_relative_path(value: object) -> bool:
     if not path or path.startswith("/") or re.match(r"^[A-Za-z]:/", path):
         return False
     return all(segment not in {"", ".", ".."} for segment in path.split("/"))
+
+
+def tracked_paths() -> list[Path]:
+    """Return tracked worktree paths, falling back to a source-tree walk."""
+
+    git_dir = REPO / ".git"
+    if git_dir.exists():
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=REPO,
+            check=True,
+            capture_output=True,
+        )
+        return [
+            REPO / raw_path.decode("utf-8")
+            for raw_path in result.stdout.split(b"\0")
+            if raw_path
+        ]
+
+    ignored_roots = {
+        ".git",
+        ".nextflow",
+        ".nf-test",
+        "work",
+        "results",
+        "stub_results",
+        "test_stub_results",
+        "test_actual_results",
+        "test_stub_work",
+        "test_actual_work",
+    }
+    return [
+        path
+        for path in REPO.rglob("*")
+        if not any(part in ignored_roots for part in path.relative_to(REPO).parts)
+    ]
+
+
+def validate_repository_hygiene() -> None:
+    paths = tracked_paths()
+
+    symlink_violations: list[str] = []
+    repository_root = REPO.resolve()
+    for path in paths:
+        if not path.is_symlink():
+            continue
+
+        target_text = os.readlink(path)
+        target = Path(target_text)
+        if target.is_absolute():
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (absolute target)"
+            )
+            continue
+
+        resolved_target = (path.parent / target).resolve()
+        try:
+            resolved_target.relative_to(repository_root)
+        except ValueError:
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (outside repository)"
+            )
+            continue
+        if not resolved_target.exists():
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (broken target)"
+            )
+
+    check(
+        not symlink_violations,
+        "Tracked symlinks are portable, repository-local, and resolve",
+    )
+
+    source_suffixes = {".nf", ".config", ".sh", ".R", ".yaml", ".yml", ".wdl"}
+    machine_path_pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])/(?:media|home|mnt|scratch|data)(?:/[^\s\"']*)?"
+    )
+    machine_path_violations: list[str] = []
+    for path in paths:
+        if path.is_symlink() or not path.is_file() or path.suffix not in source_suffixes:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if machine_path_pattern.search(text):
+            machine_path_violations.append(str(path.relative_to(REPO)))
+
+    check(
+        not machine_path_violations,
+        "Tracked workflow, configuration, and script sources contain no machine-specific paths",
+    )
+
+    check((REPO / "ref/README.md").is_file(), "Reference bundle boundary is documented")
+    check(
+        (REPO / "ref/bowtie2_idx/README.md").is_file()
+        and (REPO / "ref/trimmomatic/adapters/README.md").is_file(),
+        "Unbundled Bowtie2 and adapter assets use documented placeholders",
+    )
+
+
+    legacy_entrypoints = [
+        REPO / "cut_tag_v1.wdl",
+        REPO / "config/location.yaml",
+        REPO / "debug/config/location.yaml",
+        REPO / "debug/test_cut_run.nf",
+        REPO / "debug/test_sample.csv",
+        REPO / "debug/script/main/run_test_cut_tag.sh",
+        REPO / "example/RN-16705--04--01--2022_run.sh",
+    ]
+    check(
+        not any(path.exists() or path.is_symlink() for path in legacy_entrypoints),
+        "Broken Stage 2 debug, WDL, location, and launch entrypoints are absent",
+    )
+
+    workflow_entrypoints = sorted(
+        path.relative_to(REPO)
+        for path in paths
+        if path.is_file() and path.suffix in {".nf", ".wdl"}
+    )
+    check(
+        workflow_entrypoints == [Path("run.nf")],
+        "run.nf is the only tracked workflow entry point",
+    )
+    check(
+        (REPO / "debug/README.md").is_file()
+        and (REPO / "example/README.md").is_file(),
+        "Debug and example paths document the supported Stage 3 entry point",
+    )
 
 
 def shell_call_options(path: Path) -> list[tuple[str, set[str]]]:
@@ -423,7 +550,7 @@ def validate_scripts() -> None:
     public_wrappers = [
         path
         for path in sorted(REPO.glob("script/**/*.sh"))
-        if path.name not in {"sample_manifest.sh", "get_fragmentLen.sh"}
+        if path.name != "sample_manifest.sh"
     ]
     check(all(path.stat().st_mode & 0o111 for path in public_wrappers),
           "All public shell wrappers have execute permission")
@@ -494,6 +621,7 @@ def validate_scripts() -> None:
         "script/main/scaling_factor/align_spike-in_genome.sh": ("--output-bam", "--index-prefix"),
         "script/pooled_sample_processing/pooled_run_macs2.sh": ("--output-peak", "--replicate-bam"),
         "script/pooled_sample_processing/run_idr.sh": ("--output-summary", "--replicate-peak"),
+        "script/post_processing/QC/get_fragmentLen.sh": ("--bam", "--output"),
         "script/post_processing/run_QC.sh": ("--sample-manifest-name", "--sample-results-root"),
         "script/post_processing/symlink_final_result.sh": ("--sample-manifest-name", "--final-results-dir"),
     }
@@ -512,6 +640,7 @@ def validate_scripts() -> None:
         REPO / "script/main/run_cut_tag.sh",
         REPO / "script/main/run_peak_calling.sh",
         REPO / "script/main/run_spike_in.sh",
+        REPO / "script/post_processing/run_QC.sh",
     ]
     checked_calls = 0
     for caller in callers:
@@ -619,6 +748,7 @@ def validate_terminology() -> None:
 
 def main() -> int:
     try:
+        validate_repository_hygiene()
         validate_csv()
         validate_yaml_examples()
         validate_expected_output_manifests()
