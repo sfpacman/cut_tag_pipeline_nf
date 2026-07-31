@@ -28,9 +28,10 @@ nextflow run run.nf \
   -resume
 ```
 
-CSV and YAML records are normalized by the same validation function. A sample
-is released only after the control named by its `control_id` has produced the
-required BAM and bedGraph.
+CSV and YAML records are normalized by the same validation function. Unknown
+sample fields and simultaneously populated compatibility aliases fail before
+scheduling. A sample is released only after the control named by its
+`control_id` has produced the required BAM and bedGraph.
 
 ## Resolved pipeline configuration
 
@@ -49,8 +50,11 @@ A run can supply partial override maps named:
 - `analysis`
 
 `run.nf` merges and validates these maps before creating sample tasks. It then
-renders exact sample and replicate-group paths. The Bowtie2 executable is fixed
-in Stage 3; `analysis` does not expose a misleading aligner selector.
+renders exact sample and replicate-group paths, rejects files that would shadow
+other rendered files/directories, and preserves a sample-specific basename for
+post-processing staging. Integer analysis values are parsed as signed 64-bit
+values. The Bowtie2 executable is fixed in Stage 3; `analysis` does not expose a
+misleading aligner selector.
 
 For CSV input, combine a samplesheet with a workflow-level parameter file:
 
@@ -103,7 +107,9 @@ control/replicate provenance.
 profiles and fixture boundary are documented in [`debug/README.md`](debug/README.md);
 current CSV/YAML launch examples are in [`example/README.md`](example/README.md).
 Obsolete standalone debug, WDL, and host-specific launch paths were removed
-during the P0 readability remediation.
+during the P0 readability remediation. The subsequent P1 correctness and
+configuration-safety closures are recorded in
+[`STAGE3_DEBUG_READABILITY_REAUDIT.md`](STAGE3_DEBUG_READABILITY_REAUDIT.md).
 
 ## Terminology decisions
 

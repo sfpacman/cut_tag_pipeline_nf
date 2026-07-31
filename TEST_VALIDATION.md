@@ -44,12 +44,15 @@ test of external programs.
 | Check | Status | Result |
 |---|---:|---|
 | CSV fixture structure | **PASS** | One background control, two `role: sample` records, valid `control_id`, replicate numbers 1 and 2 |
+| Sample metadata guard | **PASS** | Accepted aliases are centralized; unknown keys and simultaneously populated aliases fail before extraction |
 | CSV-relative FASTQs | **PASS** | All six files resolve relative to the samplesheet |
 | FASTQ gzip integrity | **PASS** | All six streams are readable |
 | Expected-output generation | **PASS** | 97 stub paths and 105 integration paths; no duplicates or absolute paths |
 | Custom output configuration | **PASS** | Expected paths use only `artifacts/` and `reports/` roots |
-| `run.nf` structural audit | **PASS** | Five processes/stubs, keyed control joins, grouping, numeric sorting, balanced delimiters |
+| Output topology guard | **PASS** | Sample basenames remain stage-safe and sample/group/run files cannot block descendant paths |
+| `run.nf` structural audit | **PASS** | Five processes/stubs, keyed control joins, grouping, numeric sorting, strict sample fields, balanced delimiters |
 | Configuration-default audit | **PASS** | Defaults centralized in `nextflow.config`; overrides validated in `run.nf` |
+| Numeric boundary audit | **PASS** | `effective_genome_size` is parsed as signed 64-bit and the default exceeds the signed 32-bit limit |
 | Terminology audit | **PASS** | Canonical configuration and manifest names used; requested role/BAM terms retained |
 | Repository portability audit | **PASS** | No absolute/broken tracked symlink and no machine-specific path in tracked source files |
 | Workflow entrypoint audit | **PASS** | `run.nf` is the sole tracked workflow entry point; obsolete debug/WDL launchers are absent |
@@ -58,9 +61,10 @@ test of external programs.
 | Shell syntax | **PASS** | All 30 shell scripts pass `bash -n` |
 | Wrapper call interfaces | **PASS** | Workflow/dispatcher calls pass options recognized by target wrappers |
 | Fragment helper execution | **PASS** | Named `--bam`/`--output` paths containing spaces produce expected counts with fake `samtools` |
+| Alignment helper execution | **PASS** | Fake Bowtie2/`samtools` fixture requires explicit `samtools view -b` and verifies paths with spaces, depth, and log output |
 | Fixture sample-manifest generation | **PASS** | Per-sample TSV manifests use the production key schema |
 | Executable fixture smoke test | **PASS** | 105 non-empty outputs and all dependency/provenance checks passed |
-| Git tracking | **PASS** | P0 remediation is maintained on `fix/stage3-p0-debug-readability` with focused commits |
+| Git tracking | **PASS** | P0 remains on `fix/stage3-p0-debug-readability`; P1 is tracked on `fix/stage3-p1-debug-readability` with focused commits |
 
 Observed fixture result:
 
