@@ -441,6 +441,18 @@ def validate_run_nf() -> None:
 
     check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into row maps")
     check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML share sample normalization")
+    check("def firstPresent(raw, fieldNames, canonicalFieldName)" in source,
+          "Sample alias resolution identifies the canonical field being validated")
+    check("populatedFields.size() > 1" in source and
+          "was supplied through multiple columns/keys" in source,
+          "Sample normalization rejects simultaneously populated aliases")
+    check("def sampleFieldAliases = [" in source and
+          "def allowedSampleFields = sampleFieldAliases.values().flatten().toSet()" in source,
+          "Sample normalization defines one explicit CSV/YAML field vocabulary")
+    check("contains unknown columns/keys" in source,
+          "Sample normalization rejects unknown CSV columns and YAML keys")
+    check(source.index("def unknownFields") < source.index("def idValue"),
+          "Unknown sample fields fail before canonical metadata is extracted")
     check("candidate.toString().toLong()" in source,
           "Integer configuration values use a signed 64-bit parser")
     check(".toInteger()" not in source,
@@ -461,8 +473,22 @@ def validate_run_nf() -> None:
           "Sample run manifest uses explicit replicate terminology")
     check("output_directories.sample_dir_template must contain the '{sample}' placeholder" in source,
           "run.nf requires sample-specific directory templates")
+    check("in its final path segment so post-processing can stage sample directories uniquely" in source,
+          "Sample directory basenames remain unique during post-processing staging")
     check("'{replicate_group}' placeholder" in source,
           "run.nf requires replicate-group-specific directory templates")
+    check("def validateOutputPathTopology(filePaths, directoryPaths, context)" in source,
+          "run.nf centralizes rendered output topology validation")
+    check(source.count("validateOutputPathTopology(") == 4,
+          "Sample, replicate-group, and run-level outputs use topology validation")
+    check('otherFilePath.startsWith("${filePath}/")' in source,
+          "Output topology validation rejects files that shadow descendant files")
+    check('directoryPath == filePath || directoryPath.startsWith("${filePath}/")' in source,
+          "Output topology validation rejects files that shadow directories")
+    check("output paths contain blocking file conflicts" in source,
+          "Output topology failures explain that a configured file blocks another path")
+    check("def runDirectories = paths.findAll" in source,
+          "Run-level summary files are checked against configured result directories")
     check("flattenedSampleOutputs" in source,
           "run.nf rejects final-result filenames that are not sample-specific")
     check("staticFilenameKeys" in source,
