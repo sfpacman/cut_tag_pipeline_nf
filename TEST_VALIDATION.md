@@ -1,6 +1,6 @@
 # Stage 3 test and validation report
 
-Generated: 2026-07-29
+Generated: 2026-07-31
 
 This report distinguishes checks executed in the handoff environment from
 formal Nextflow/nf-test runs that require the target development system.
@@ -51,12 +51,16 @@ test of external programs.
 | `run.nf` structural audit | **PASS** | Five processes/stubs, keyed control joins, grouping, numeric sorting, balanced delimiters |
 | Configuration-default audit | **PASS** | Defaults centralized in `nextflow.config`; overrides validated in `run.nf` |
 | Terminology audit | **PASS** | Canonical configuration and manifest names used; requested role/BAM terms retained |
+| Repository portability audit | **PASS** | No absolute/broken tracked symlink and no machine-specific path in tracked source files |
+| Workflow entrypoint audit | **PASS** | `run.nf` is the sole tracked workflow entry point; obsolete debug/WDL launchers are absent |
+| Reference placeholder audit | **PASS** | Required external Bowtie2 and adapter assets are documented without workstation links |
 | Hard-coded path audit | **PASS** | No machine-specific path or legacy layout in active workflow/shell scripts |
-| Shell syntax | **PASS** | All shell scripts pass `bash -n` |
+| Shell syntax | **PASS** | All 30 shell scripts pass `bash -n` |
 | Wrapper call interfaces | **PASS** | Workflow/dispatcher calls pass options recognized by target wrappers |
+| Fragment helper execution | **PASS** | Named `--bam`/`--output` paths containing spaces produce expected counts with fake `samtools` |
 | Fixture sample-manifest generation | **PASS** | Per-sample TSV manifests use the production key schema |
 | Executable fixture smoke test | **PASS** | 105 non-empty outputs and all dependency/provenance checks passed |
-| Git tracking | **PASS** | Terminology changes are maintained on a dedicated Git branch and committed before handoff |
+| Git tracking | **PASS** | P0 remediation is maintained on `fix/stage3-p0-debug-readability` with focused commits |
 
 Observed fixture result:
 

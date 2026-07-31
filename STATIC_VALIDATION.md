@@ -1,6 +1,6 @@
 # Stage 3 static validation report
 
-Generated: 2026-07-29
+Generated: 2026-07-31
 
 | Check | Status | Detail |
 |---|---:|---|
@@ -15,12 +15,16 @@ Generated: 2026-07-29
 | Control synchronization | **PASS** | Sample and pooled branches use keyed `combine(..., by: 0)` joins |
 | Replicate grouping | **PASS** | `groupTuple(by: 0)` followed by numeric `replicate_number` sorting |
 | Configured publishing | **PASS** | Sample, pooled, IDR, and nested post-processing roots retain configured paths |
-| Hard-coded path audit | **PASS** | No machine-specific absolute path or legacy output layout in active workflow/scripts |
+| Tracked symlink portability | **PASS** | No absolute, repository-external, or broken tracked symlink remains |
+| Workflow entrypoint hygiene | **PASS** | `run.nf` is the only tracked `.nf`/`.wdl` entry point; obsolete debug/WDL launchers are absent |
+| Hard-coded path audit | **PASS** | No machine-specific absolute path in tracked workflow, configuration, shell, R, YAML, or symlink targets |
+| Reference boundary | **PASS** | Unbundled Bowtie2 and adapter assets use documented placeholders rather than workstation links |
 | Shell interfaces | **PASS** | Active and retained wrappers use named, explicit input/output options |
+| Fragment-length helper | **PASS** | Strict named interface is executable-tested with whitespace-containing paths and deterministic fake `samtools` output |
 | Caller/parser compatibility | **PASS** | Dispatcher options are checked against target wrapper parsers |
 | Stub expected-output manifest | **PASS** | 97 unique relative paths under custom roots |
 | Integration expected-output manifest | **PASS** | 105 unique relative paths under custom roots |
-| Shell syntax | **PASS** | `bash -n` accepts all shell scripts |
+| Shell syntax | **PASS** | `bash -n` accepts all 30 shell scripts |
 | Executable fixture smoke test | **PASS** | 105 non-empty outputs; control, replicate, pooled, IDR, and post-processing provenance preserved |
 | Terminology audit | **PASS** | User-facing configs/tests use canonical names; legacy sample aliases are restricted to parser compatibility |
 | Nextflow execution | **NOT RUN** | Nextflow executable is unavailable in this environment |

@@ -1,8 +1,10 @@
 # Stage 3 DSL2 runner
 
-`run.nf` is the orchestration layer for the CUT&Tag migration. It accepts CSV
-or YAML sample metadata, resolves pipeline configuration, and writes a sample
-run manifest containing exact paths for the retained shell scripts.
+`run.nf` is the sole supported workflow entry point for the CUT&Tag migration.
+It accepts CSV or YAML sample metadata, resolves pipeline configuration, and
+writes a sample run manifest containing exact paths for the retained shell
+scripts. Supported debug profiles are documented in `debug/README.md`; there
+is no second debug workflow.
 
 ## 1. Sample input
 
@@ -96,6 +98,11 @@ reference_assets:
 ```
 
 Bowtie2 index values are prefixes, not necessarily standalone files.
+
+The repository does not bundle a complete biological reference package.
+Provide `--ref_dir` and any necessary `reference_assets` overrides as described
+in [`ref/README.md`](ref/README.md). Tracked workstation-specific symlinks are
+rejected by repository validation.
 
 ### Filename templates
 

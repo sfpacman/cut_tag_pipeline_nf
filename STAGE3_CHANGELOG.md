@@ -1,5 +1,25 @@
 # Stage 3 change log
 
+## P0 debug/readability remediation
+
+The 2026-07-31 P0 pass removes portability and entrypoint hazards before any
+new workflow features:
+
+- broken absolute symlinks for the Bowtie2 index and adapter FASTA were removed
+  and replaced with documented external-reference placeholders;
+- `run.nf` is now the only workflow entry point; stale debug/WDL/location files
+  and the workstation-specific legacy launcher were removed;
+- debug and example directories now document the supported Stage 3 profiles
+  and launch commands;
+- `get_fragmentLen.sh` now uses strict shell mode and named `--bam`/`--output`
+  options; and
+- repository validation now covers symlink targets, all tracked source paths,
+  entrypoint uniqueness, wrapper help/interfaces, and an executable
+  fragment-length helper fixture.
+
+See [`STAGE3_DEBUG_READABILITY_REAUDIT.md`](STAGE3_DEBUG_READABILITY_REAUDIT.md)
+for the recovered audit scope, evidence, and deferred work.
+
 Stage 3 moves output/reference assumptions from shell implementations into a
 validated Nextflow configuration and records exact per-sample paths in a sample
 run manifest.

@@ -97,6 +97,14 @@ Both use a deliberately custom configuration (`mapping/bam`, `peaks/macs2`,
 outputs. The non-stub fixture test verifies 105 non-empty expected outputs and
 control/replicate provenance.
 
+## Supported debug and example paths
+
+[`run.nf`](run.nf) is the only workflow entry point. The supported development
+profiles and fixture boundary are documented in [`debug/README.md`](debug/README.md);
+current CSV/YAML launch examples are in [`example/README.md`](example/README.md).
+Obsolete standalone debug, WDL, and host-specific launch paths were removed
+during the P0 readability remediation.
+
 ## Terminology decisions
 
 The terminology cleanup is documented in [`TERMINOLOGY.md`](TERMINOLOGY.md).
@@ -116,7 +124,8 @@ deepTools, bedtools, MACS2, SEACR, IDR, R, and optional ROSE2/Coltron
 components. The legacy [`conda_env_no_build.yml`](conda_env_no_build.yml) is not
 a complete reproducible lock for all programs. A biological run also requires
 a complete adapter/reference bundle configured through `ref_dir` and
-`reference_assets`.
+`reference_assets`; the repository intentionally contains only the boundary
+documentation in [`ref/README.md`](ref/README.md), not machine-local symlinks.
 
 The next nf-core-oriented step is to split the monolithic sample wrapper into
 atomic modules with containers, software-version channels, schema validation,

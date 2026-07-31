@@ -44,12 +44,15 @@ per-sample metadata. Generic helpers such as `safe_relative_path`,
 |---|---|
 | `pooled_run_macs2.sh` | Repeated replicate BAM options, control BAM, exact peak/summary outputs, genome size |
 | `run_idr.sh` | Repeated replicate peaks, pooled peak, exact peak/summary outputs, threshold |
+| `post_processing/QC/get_fragmentLen.sh` | Named `--bam` and `--output` paths with strict shell failure propagation |
 | `post_processing/run_QC.sh` | Sample-results root, sample-manifest filename, common/QC script directories |
 | `post_processing/symlink_final_result.sh` | Explicit final destinations plus sample-results root and sample-manifest filename |
 
 ## Audit invariants
 
-- no executable shell script contains a machine-specific absolute reference;
+- no tracked source or symlink target contains a machine-specific absolute reference;
+- tracked symlinks, when present, must be relative, repository-local, and resolvable;
+- `run.nf` is the sole workflow entry point; debug and example paths only document it;
 - no active shell script embeds the legacy sample output tree;
 - every public wrapper accepts named options and `--help`;
 - caller options are checked against each target parser;

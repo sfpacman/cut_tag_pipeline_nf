@@ -563,6 +563,50 @@ def validate_scripts() -> None:
         )
         check(result.returncode == 0, f"{wrapper.relative_to(REPO)} accepts --help")
 
+    with tempfile.TemporaryDirectory(prefix="cut-tag-fragment-helper.") as temp_dir:
+        temp_path = Path(temp_dir)
+        fake_bin = temp_path / "fake bin"
+        fake_bin.mkdir()
+        fake_samtools = fake_bin / "samtools"
+        fake_samtools.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" -eq 4 ]]
+[[ "$1" == view && "$2" == -F && "$3" == 0x04 ]]
+[[ "$4" == "${EXPECTED_BAM}" ]]
+printf 'read1\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t100\\tA\\tI\\n'
+printf 'read2\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+printf 'read3\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t150\\tA\\tI\\n'
+printf 'read4\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t-150\\tA\\tI\\n'
+""",
+            encoding="utf-8",
+        )
+        fake_samtools.chmod(0o755)
+
+        input_bam = temp_path / "input with spaces.bam"
+        input_bam.write_text("fixture\n", encoding="utf-8")
+        output_file = temp_path / "output with spaces" / "fragment lengths.tsv"
+        environment = os.environ.copy()
+        environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+        environment["EXPECTED_BAM"] = str(input_bam)
+
+        subprocess.run(
+            [
+                "bash",
+                str(REPO / "script/post_processing/QC/get_fragmentLen.sh"),
+                "--bam",
+                str(input_bam),
+                "--output",
+                str(output_file),
+            ],
+            check=True,
+            env=environment,
+        )
+        check(
+            output_file.read_text(encoding="utf-8") == "100\t1\n150\t1\n",
+            "Fragment-length helper handles named paths and paired-fragment counts",
+        )
+
     active_sources = [RUN_NF, NEXTFLOW_CONFIG]
     active_sources.extend(sorted(REPO.glob("script/**/*")))
     forbidden_machine_paths = re.compile(r"(?<![A-Za-z0-9_.-])/(?:media|home|mnt|scratch|data)(?:/[^\s\"\']*)?")

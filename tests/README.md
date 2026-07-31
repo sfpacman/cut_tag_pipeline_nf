@@ -32,6 +32,11 @@ This is an orchestration test, not biological validation of external tools.
 
 ## Local validation without Nextflow
 
+`tests/validate_repository.py` also guards the P0 portability/readability
+boundary: portable symlinks, one workflow entry point, no machine-specific
+tracked source paths, named wrapper interfaces, and an executable
+fragment-length helper fixture using paths with spaces.
+
 ```bash
 python3 tests/generate_expected_output_manifests.py
 python3 tests/validate_repository.py
