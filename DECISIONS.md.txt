@@ -1,0 +1,64 @@
+# DECISIONS.md.txt
+
+Updated: 2026-08-02
+
+## Provenance
+
+No prior `DECISIONS.md.txt` was supplied with the session files or reachable in
+the restored all-branches bundle. The entries below record only decisions made
+for the version-pinned container implementation; they do not reconstruct
+missing project history.
+
+## Container implementation decisions
+
+**DEC-CNT01 — Shared Stage 3 runtime**
+
+State: IMPLEMENTED
+
+Use one Singularity/Apptainer runtime for the five current Stage 3 processes.
+The retained shell wrappers invoke multiple biological tools per process, so a
+per-tool image split would not match the current process boundaries. Revisit
+this decision when the wrappers are decomposed into atomic nf-core-style
+modules.
+
+**DEC-CNT02 — Pinned inputs with an explicit reproducibility boundary**
+
+State: IMPLEMENTED
+
+Pin the micromamba base image by OCI digest and pin every direct Conda package
+to an exact version in a version-controlled environment file. Transitive Conda
+dependencies remain build-time solver output. A verified production image must
+therefore be archived with its SIF checksum and build record.
+
+**DEC-CNT03 — Opt-in runtime profiles**
+
+State: IMPLEMENTED
+
+Keep existing standard and fixture execution host-based unless a container
+profile is selected. Add separate `singularity` and `apptainer` profiles that
+enable only the requested engine and attach the shared image to all five named
+processes.
+
+**DEC-CNT04 — Configurable local SIF path**
+
+State: IMPLEMENTED
+
+Default to the versioned project-local image path
+`containers/images/cut-tag-pipeline-0.3.1dev.sif` and permit replacement with
+`--container_image`. Built SIF files remain outside Git.
+
+**DEC-CNT05 — Optional ROSE2 path**
+
+State: DEFERRED
+
+Do not bundle ROSE2 until an accepted, version-pinned source and compatible
+dependency set are selected. Runs using `run_rose2=true` require a custom image
+provided through `--container_image`.
+
+**DEC-CNT06 — Validation claims**
+
+State: IMPLEMENTED
+
+Report static validation and fixture smoke tests separately from image build,
+container `%test`, Nextflow execution, and biological execution. Checks not run
+in the implementation environment remain `UNVERIFIED`, never passed.

@@ -69,3 +69,7 @@ test_actual_work/
 # Python cache files
 __pycache__/
 *.py[cod]
+
+# Locally built Singularity/Apptainer images
+containers/images/
+*.sif

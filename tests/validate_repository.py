@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import os
 import re
 import subprocess
 import sys
@@ -18,6 +19,10 @@ REPO = Path(__file__).resolve().parents[1]
 CSV_FILE = REPO / "tests/data/samplesheet.csv"
 RUN_NF = REPO / "run.nf"
 NEXTFLOW_CONFIG = REPO / "nextflow.config"
+CONTAINER_CONFIG = REPO / "conf/containers.config"
+CONTAINER_DEFINITION = REPO / "containers/cut_tag_pipeline.def"
+CONTAINER_ENVIRONMENT = REPO / "containers/environment.yml"
+CONTAINER_DOCUMENTATION = REPO / "containers/README.md"
 
 
 class ValidationFailure(RuntimeError):
@@ -43,6 +48,132 @@ def is_safe_relative_path(value: object) -> bool:
     if not path or path.startswith("/") or re.match(r"^[A-Za-z]:/", path):
         return False
     return all(segment not in {"", ".", ".."} for segment in path.split("/"))
+
+
+def tracked_paths() -> list[Path]:
+    """Return tracked worktree paths, falling back to a source-tree walk."""
+
+    git_dir = REPO / ".git"
+    if git_dir.exists():
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=REPO,
+            check=True,
+            capture_output=True,
+        )
+        return [
+            REPO / raw_path.decode("utf-8")
+            for raw_path in result.stdout.split(b"\0")
+            if raw_path
+        ]
+
+    ignored_roots = {
+        ".git",
+        ".nextflow",
+        ".nf-test",
+        "work",
+        "results",
+        "stub_results",
+        "test_stub_results",
+        "test_actual_results",
+        "test_stub_work",
+        "test_actual_work",
+    }
+    return [
+        path
+        for path in REPO.rglob("*")
+        if not any(part in ignored_roots for part in path.relative_to(REPO).parts)
+    ]
+
+
+def validate_repository_hygiene() -> None:
+    paths = tracked_paths()
+
+    symlink_violations: list[str] = []
+    repository_root = REPO.resolve()
+    for path in paths:
+        if not path.is_symlink():
+            continue
+
+        target_text = os.readlink(path)
+        target = Path(target_text)
+        if target.is_absolute():
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (absolute target)"
+            )
+            continue
+
+        resolved_target = (path.parent / target).resolve()
+        try:
+            resolved_target.relative_to(repository_root)
+        except ValueError:
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (outside repository)"
+            )
+            continue
+        if not resolved_target.exists():
+            symlink_violations.append(
+                f"{path.relative_to(REPO)} -> {target_text} (broken target)"
+            )
+
+    check(
+        not symlink_violations,
+        "Tracked symlinks are portable, repository-local, and resolve",
+    )
+
+    source_suffixes = {".nf", ".config", ".def", ".sh", ".R", ".yaml", ".yml", ".wdl"}
+    machine_path_pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])/(?:media|home|mnt|scratch|data)(?:/[^\s\"']*)?"
+    )
+    machine_path_violations: list[str] = []
+    for path in paths:
+        if path.is_symlink() or not path.is_file() or path.suffix not in source_suffixes:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if machine_path_pattern.search(text):
+            machine_path_violations.append(str(path.relative_to(REPO)))
+
+    check(
+        not machine_path_violations,
+        "Tracked workflow, configuration, and script sources contain no machine-specific paths",
+    )
+
+    check((REPO / "ref/README.md").is_file(), "Reference bundle boundary is documented")
+    check(
+        (REPO / "ref/bowtie2_idx/README.md").is_file()
+        and (REPO / "ref/trimmomatic/adapters/README.md").is_file(),
+        "Unbundled Bowtie2 and adapter assets use documented placeholders",
+    )
+
+
+    legacy_entrypoints = [
+        REPO / "cut_tag_v1.wdl",
+        REPO / "config/location.yaml",
+        REPO / "debug/config/location.yaml",
+        REPO / "debug/test_cut_run.nf",
+        REPO / "debug/test_sample.csv",
+        REPO / "debug/script/main/run_test_cut_tag.sh",
+        REPO / "example/RN-16705--04--01--2022_run.sh",
+    ]
+    check(
+        not any(path.exists() or path.is_symlink() for path in legacy_entrypoints),
+        "Broken Stage 2 debug, WDL, location, and launch entrypoints are absent",
+    )
+
+    workflow_entrypoints = sorted(
+        path.relative_to(REPO)
+        for path in paths
+        if path.is_file() and path.suffix in {".nf", ".wdl"}
+    )
+    check(
+        workflow_entrypoints == [Path("run.nf")],
+        "run.nf is the only tracked workflow entry point",
+    )
+    check(
+        (REPO / "debug/README.md").is_file()
+        and (REPO / "example/README.md").is_file(),
+        "Debug and example paths document the supported Stage 3 entry point",
+    )
 
 
 def shell_call_options(path: Path) -> list[tuple[str, set[str]]]:
@@ -283,6 +414,198 @@ def validate_pipeline_config() -> None:
           "User analysis settings do not pretend to select an aligner")
     check("version         = '0.3.1dev'" in source, "Nextflow manifest identifies Stage 3")
 
+    effective_size_match = re.search(
+        r"(?m)^\s*effective_genome_size\s*:\s*([0-9]+)\s*,?\s*$",
+        source,
+    )
+    check(effective_size_match is not None, "Default effective genome size is an integer literal")
+    effective_size = int(effective_size_match.group(1))
+    check(
+        effective_size > 2_147_483_647,
+        "Validation fixture exercises an effective genome size above the 32-bit limit",
+    )
+    check(
+        effective_size <= 9_223_372_036_854_775_807,
+        "Default effective genome size fits the signed 64-bit parser",
+    )
+
+
+
+def profile_body(source: str, profile_name: str) -> str:
+    """Return a simple profile body from nextflow.config."""
+
+    match = re.search(
+        rf"(?ms)^    {re.escape(profile_name)} \{{\n(.*?)^    \}}$",
+        source,
+    )
+    if match is None:
+        raise ValidationFailure(f"nextflow.config defines the {profile_name} profile")
+    return match.group(1)
+
+
+def validate_containers() -> None:
+    """Validate pinned definitions and static Nextflow container wiring."""
+
+    required_paths = (
+        CONTAINER_CONFIG,
+        CONTAINER_DEFINITION,
+        CONTAINER_ENVIRONMENT,
+        CONTAINER_DOCUMENTATION,
+    )
+    for required_path in required_paths:
+        check(required_path.is_file(), f"{required_path.relative_to(REPO)} exists")
+
+    environment = yaml.safe_load(CONTAINER_ENVIRONMENT.read_text(encoding="utf-8"))
+    check(isinstance(environment, dict), "Container environment parses as a YAML mapping")
+    check(environment.get("name") == "base", "Container packages install into the micromamba base environment")
+    check(
+        environment.get("channels") == ["conda-forge", "bioconda", "nodefaults"],
+        "Container environment uses ordered conda-forge/Bioconda channels without defaults",
+    )
+
+    dependencies = environment.get("dependencies")
+    check(isinstance(dependencies, list) and dependencies, "Container environment declares dependencies")
+    check(
+        all(isinstance(dependency, str) for dependency in dependencies),
+        "Container environment contains only direct package pins",
+    )
+
+    parsed_dependencies: dict[str, str] = {}
+    for dependency in dependencies:
+        check(
+            dependency.count("=") == 1
+            and not any(operator in dependency for operator in ("<", ">", "!", "~", "*")),
+            f"Container dependency is exactly version-pinned: {dependency}",
+        )
+        package_name, package_version = dependency.split("=", 1)
+        check(package_name not in parsed_dependencies, f"Container package pin is unique: {package_name}")
+        parsed_dependencies[package_name] = package_version
+
+    expected_dependencies = {
+        "python": "3.9.18",
+        "numpy": "1.19.5",
+        "scipy": "1.9.3",
+        "fastqc": "0.12.1",
+        "trimmomatic": "0.39",
+        "bowtie2": "2.5.1",
+        "samtools": "1.17",
+        "picard": "3.1.0",
+        "openjdk": "20.0.0",
+        "deeptools": "3.5.4",
+        "bedtools": "2.31.0",
+        "macs2": "2.2.9.1",
+        "seacr": "1.3",
+        "idr": "2.0.4.2",
+        "r-base": "4.3.1",
+        "r-r.utils": "2.12.3",
+        "r-dplyr": "1.1.3",
+        "bioconductor-rtracklayer": "1.62.0",
+        "bioconductor-chromvar": "1.24.0",
+    }
+    check(
+        parsed_dependencies == expected_dependencies,
+        "Container environment contains the reviewed direct runtime package set",
+    )
+
+    definition = CONTAINER_DEFINITION.read_text(encoding="utf-8")
+    base_digest = "sha256:0d2870c1159dfb0c285e1c942c68385cd1110255cc9551838a29e48793e21af1"
+    check("Bootstrap: docker" in definition, "Container definition uses the OCI/Docker bootstrap agent")
+    check(
+        f"From: mambaorg/micromamba@{base_digest}" in definition,
+        "Container base image is pinned by immutable OCI digest",
+    )
+    check("1.5.8-jammy" in definition, "Container labels retain the human-readable base-image version")
+    check("latest" not in definition.lower(), "Container definition does not use a latest tag")
+    check(
+        "containers/environment.yml /tmp/cut-tag-environment.yml" in definition,
+        "Container definition installs the version-controlled environment file",
+    )
+    for section in ("%labels", "%files", "%post", "%environment", "%test"):
+        check(definition.count(section) == 1, f"Container definition has one {section} section")
+    check(
+        "/bin/micromamba install --yes --name base --file /tmp/cut-tag-environment.yml" in definition,
+        "Container definition installs the pinned package specification",
+    )
+    for executable in (
+        "fastqc", "trimmomatic", "bowtie2", "samtools", "picard", "bamCoverage",
+        "bedtools", "macs2", "SEACR_1.3.sh", "idr", "Rscript", "python",
+    ):
+        check(executable in definition, f"Container build test covers executable {executable}")
+    for package_name, package_version in (
+        ("R.utils", "2.12.3"),
+        ("dplyr", "1.1.3"),
+        ("rtracklayer", "1.62.0"),
+        ("chromVAR", "1.24.0"),
+    ):
+        check(
+            f'packageVersion("{package_name}")) == "{package_version}"' in definition,
+            f"Container build test checks {package_name} {package_version}",
+        )
+
+    container_config = CONTAINER_CONFIG.read_text(encoding="utf-8")
+    check(
+        'container_image = "${projectDir}/containers/images/cut-tag-pipeline-0.3.1dev.sif"'
+        in container_config,
+        "Container image parameter resolves to a versioned project-local absolute path",
+    )
+    expected_processes = (
+        "RUN_CONTROL",
+        "RUN_SAMPLE_WITH_CONTROL",
+        "RUN_POOLED_MACS2",
+        "RUN_IDR",
+        "RUN_POST_PROCESSING",
+    )
+    configured_processes = re.findall(r"(?m)^    withName: ([A-Z0-9_]+) \{$", container_config)
+    check(
+        configured_processes == list(expected_processes),
+        "Container configuration maps the five Stage 3 processes in dataflow order",
+    )
+    check(
+        container_config.count("container = params.container_image") == len(expected_processes),
+        "Every Stage 3 process uses the configurable runtime image",
+    )
+
+    nextflow_config = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
+    check(
+        "includeConfig 'conf/containers.config'" in nextflow_config,
+        "nextflow.config includes the process container mapping",
+    )
+    for host_profile in ("standard", "test_stub", "test_actual"):
+        body = profile_body(nextflow_config, host_profile)
+        for engine in ("docker", "singularity", "apptainer"):
+            check(
+                re.search(rf"(?m)^\s*{engine}\.enabled\s*=\s*false\s*$", body) is not None,
+                f"{host_profile} preserves host execution by disabling {engine}",
+            )
+
+    singularity_profile = profile_body(nextflow_config, "singularity")
+    check("singularity.enabled         = true" in singularity_profile,
+          "Singularity profile enables SingularityCE")
+    check("singularity.autoMounts      = true" in singularity_profile,
+          "Singularity profile enables host-path automounts")
+    check("docker.enabled              = false" in singularity_profile
+          and "apptainer.enabled           = false" in singularity_profile,
+          "Singularity profile disables competing container engines")
+
+    apptainer_profile = profile_body(nextflow_config, "apptainer")
+    check("apptainer.enabled           = true" in apptainer_profile,
+          "Apptainer profile enables Apptainer")
+    check("apptainer.autoMounts        = true" in apptainer_profile,
+          "Apptainer profile enables host-path automounts")
+    check("docker.enabled              = false" in apptainer_profile
+          and "singularity.enabled         = false" in apptainer_profile,
+          "Apptainer profile disables competing container engines")
+
+    gitignore = (REPO / ".gitignore").read_text(encoding="utf-8")
+    check("containers/images/" in gitignore and "*.sif" in gitignore,
+          "Locally built SIF images are excluded from Git")
+
+    documentation = CONTAINER_DOCUMENTATION.read_text(encoding="utf-8")
+    check("run_rose2=true" in documentation and "custom image" in documentation,
+          "Container documentation records the optional ROSE2 image boundary")
+    check("**unverified**" in documentation.lower() and "not passed" in documentation.lower(),
+          "Container documentation marks unexecuted build and runtime checks as unverified")
+
 
 def validate_run_nf() -> None:
     source = RUN_NF.read_text(encoding="utf-8")
@@ -299,6 +622,22 @@ def validate_run_nf() -> None:
 
     check(".splitCsv(header: true, strip: true)" in source, "run.nf parses CSV headers into row maps")
     check("normaliseSamples(rawRows, defaults)" in source, "CSV and YAML share sample normalization")
+    check("def firstPresent(raw, fieldNames, canonicalFieldName)" in source,
+          "Sample alias resolution identifies the canonical field being validated")
+    check("populatedFields.size() > 1" in source and
+          "was supplied through multiple columns/keys" in source,
+          "Sample normalization rejects simultaneously populated aliases")
+    check("def sampleFieldAliases = [" in source and
+          "def allowedSampleFields = sampleFieldAliases.values().flatten().toSet()" in source,
+          "Sample normalization defines one explicit CSV/YAML field vocabulary")
+    check("contains unknown columns/keys" in source,
+          "Sample normalization rejects unknown CSV columns and YAML keys")
+    check(source.index("def unknownFields") < source.index("def idValue"),
+          "Unknown sample fields fail before canonical metadata is extracted")
+    check("candidate.toString().toLong()" in source,
+          "Integer configuration values use a signed 64-bit parser")
+    check(".toInteger()" not in source,
+          "run.nf does not narrow effective genome sizes to 32 bits")
     check("mergeConfigSection" in source, "run.nf merges default and per-run configuration sections")
     check("resolvePipelineConfig" in source, "run.nf resolves a validated pipeline configuration")
     check("params.output_directory_defaults" in source, "run.nf reads output directory defaults")
@@ -315,8 +654,22 @@ def validate_run_nf() -> None:
           "Sample run manifest uses explicit replicate terminology")
     check("output_directories.sample_dir_template must contain the '{sample}' placeholder" in source,
           "run.nf requires sample-specific directory templates")
+    check("in its final path segment so post-processing can stage sample directories uniquely" in source,
+          "Sample directory basenames remain unique during post-processing staging")
     check("'{replicate_group}' placeholder" in source,
           "run.nf requires replicate-group-specific directory templates")
+    check("def validateOutputPathTopology(filePaths, directoryPaths, context)" in source,
+          "run.nf centralizes rendered output topology validation")
+    check(source.count("validateOutputPathTopology(") == 4,
+          "Sample, replicate-group, and run-level outputs use topology validation")
+    check('otherFilePath.startsWith("${filePath}/")' in source,
+          "Output topology validation rejects files that shadow descendant files")
+    check('directoryPath == filePath || directoryPath.startsWith("${filePath}/")' in source,
+          "Output topology validation rejects files that shadow directories")
+    check("output paths contain blocking file conflicts" in source,
+          "Output topology failures explain that a configured file blocks another path")
+    check("def runDirectories = paths.findAll" in source,
+          "Run-level summary files are checked against configured result directories")
     check("flattenedSampleOutputs" in source,
           "run.nf rejects final-result filenames that are not sample-specific")
     check("staticFilenameKeys" in source,
@@ -413,6 +766,120 @@ def validate_nf_tests() -> None:
         check(deprecated not in actual_test.lower(), f"Integration nf-test omits deprecated term '{deprecated}'")
 
 
+def validate_alignment_wrapper() -> None:
+    """Exercise align_genome.sh with fake tools and whitespace-containing paths."""
+
+    with tempfile.TemporaryDirectory(prefix="cut-tag-alignment-helper.") as temp_dir:
+        temp_path = Path(temp_dir)
+        fake_bin = temp_path / "fake bin"
+        fake_bin.mkdir()
+
+        fake_bowtie2 = fake_bin / "bowtie2"
+        fake_bowtie2.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+printf 'fixture bowtie2 log\\n' >&2
+printf '@HD\\tVN:1.6\\n'
+printf 'read1\\t99\\tchr1\\t1\\t60\\t50M\\t=\\t51\\t100\\tA\\tI\\n'
+printf 'read1\\t147\\tchr1\\t51\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+""",
+            encoding="utf-8",
+        )
+        fake_bowtie2.chmod(0o755)
+
+        fake_samtools = fake_bin / "samtools"
+        fake_samtools.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -eq 7 && "$1" == view && "$2" == -1 && "$3" == -F &&
+      "$4" == 0x04 && "$5" == -b && "$6" == -S && "$7" == /dev/stdin ]]; then
+    cat >/dev/null
+    printf 'raw-bam\\n'
+    exit 0
+fi
+
+if [[ "$#" -eq 7 && "$1" == view && "$2" == -b && "$3" == -L &&
+      "$4" == "${EXPECTED_BED}" && "$5" == -o &&
+      "$7" == "${EXPECTED_OUTPUT_BAM}" ]]; then
+    printf 'filtered-bam\\n' > "$6"
+    exit 0
+fi
+
+if [[ "$#" -eq 4 && "$1" == view && "$2" == -F && "$3" == 0x04 &&
+      "$4" == "${EXPECTED_OUTPUT_BAM}" ]]; then
+    printf 'read1\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t51\\t100\\tA\\tI\\n'
+    printf 'read2\\t0\\tchr1\\t51\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+    exit 0
+fi
+
+printf 'Unexpected samtools arguments:' >&2
+printf ' <%s>' "$@" >&2
+printf '\\n' >&2
+exit 64
+""",
+            encoding="utf-8",
+        )
+        fake_samtools.chmod(0o755)
+
+        input_dir = temp_path / "input files"
+        input_dir.mkdir()
+        fastq_1 = input_dir / "read 1.fastq.gz"
+        fastq_2 = input_dir / "read 2.fastq.gz"
+        included_regions = input_dir / "included regions.bed"
+        fastq_1.write_text("fixture read 1\n", encoding="utf-8")
+        fastq_2.write_text("fixture read 2\n", encoding="utf-8")
+        included_regions.write_text("chr1\t0\t1000\n", encoding="utf-8")
+
+        output_dir = temp_path / "output files"
+        output_bam = output_dir / "filtered alignment.bam"
+        sequence_depth = output_dir / "sequence depth.txt"
+        log_file = output_dir / "aligner log.txt"
+
+        environment = os.environ.copy()
+        environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+        environment["EXPECTED_BED"] = str(included_regions)
+        environment["EXPECTED_OUTPUT_BAM"] = str(output_bam)
+
+        subprocess.run(
+            [
+                "bash",
+                str(REPO / "script/main/align_genome.sh"),
+                "--index-prefix",
+                str(input_dir / "index prefix"),
+                "--included-regions-bed",
+                str(included_regions),
+                "--fastq1",
+                str(fastq_1),
+                "--fastq2",
+                str(fastq_2),
+                "--output-bam",
+                str(output_bam),
+                "--sequence-depth",
+                str(sequence_depth),
+                "--log",
+                str(log_file),
+                "--threads",
+                "3",
+            ],
+            check=True,
+            env=environment,
+        )
+
+        check(
+            output_bam.read_text(encoding="utf-8") == "filtered-bam\n",
+            "Alignment helper requests BAM for the included-region filtering step",
+        )
+        check(
+            sequence_depth.read_text(encoding="utf-8") == "2\n",
+            "Alignment helper records unique mapped read names after filtering",
+        )
+        check(
+            log_file.read_text(encoding="utf-8") == "fixture bowtie2 log\n",
+            "Alignment helper preserves the explicit aligner log destination",
+        )
+
+
 def validate_scripts() -> None:
     scripts = sorted(set(REPO.glob("script/**/*.sh")) | set(REPO.glob("tests/**/*.sh")))
     check(bool(scripts), "Shell-script inventory is non-empty")
@@ -423,7 +890,7 @@ def validate_scripts() -> None:
     public_wrappers = [
         path
         for path in sorted(REPO.glob("script/**/*.sh"))
-        if path.name not in {"sample_manifest.sh", "get_fragmentLen.sh"}
+        if path.name != "sample_manifest.sh"
     ]
     check(all(path.stat().st_mode & 0o111 for path in public_wrappers),
           "All public shell wrappers have execute permission")
@@ -435,6 +902,52 @@ def validate_scripts() -> None:
             check=False,
         )
         check(result.returncode == 0, f"{wrapper.relative_to(REPO)} accepts --help")
+
+    with tempfile.TemporaryDirectory(prefix="cut-tag-fragment-helper.") as temp_dir:
+        temp_path = Path(temp_dir)
+        fake_bin = temp_path / "fake bin"
+        fake_bin.mkdir()
+        fake_samtools = fake_bin / "samtools"
+        fake_samtools.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" -eq 4 ]]
+[[ "$1" == view && "$2" == -F && "$3" == 0x04 ]]
+[[ "$4" == "${EXPECTED_BAM}" ]]
+printf 'read1\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t100\\tA\\tI\\n'
+printf 'read2\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t-100\\tA\\tI\\n'
+printf 'read3\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t150\\tA\\tI\\n'
+printf 'read4\\t0\\tchr1\\t1\\t60\\t50M\\t=\\t1\\t-150\\tA\\tI\\n'
+""",
+            encoding="utf-8",
+        )
+        fake_samtools.chmod(0o755)
+
+        input_bam = temp_path / "input with spaces.bam"
+        input_bam.write_text("fixture\n", encoding="utf-8")
+        output_file = temp_path / "output with spaces" / "fragment lengths.tsv"
+        environment = os.environ.copy()
+        environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+        environment["EXPECTED_BAM"] = str(input_bam)
+
+        subprocess.run(
+            [
+                "bash",
+                str(REPO / "script/post_processing/QC/get_fragmentLen.sh"),
+                "--bam",
+                str(input_bam),
+                "--output",
+                str(output_file),
+            ],
+            check=True,
+            env=environment,
+        )
+        check(
+            output_file.read_text(encoding="utf-8") == "100\t1\n150\t1\n",
+            "Fragment-length helper handles named paths and paired-fragment counts",
+        )
+
+    validate_alignment_wrapper()
 
     active_sources = [RUN_NF, NEXTFLOW_CONFIG]
     active_sources.extend(sorted(REPO.glob("script/**/*")))
@@ -494,6 +1007,7 @@ def validate_scripts() -> None:
         "script/main/scaling_factor/align_spike-in_genome.sh": ("--output-bam", "--index-prefix"),
         "script/pooled_sample_processing/pooled_run_macs2.sh": ("--output-peak", "--replicate-bam"),
         "script/pooled_sample_processing/run_idr.sh": ("--output-summary", "--replicate-peak"),
+        "script/post_processing/QC/get_fragmentLen.sh": ("--bam", "--output"),
         "script/post_processing/run_QC.sh": ("--sample-manifest-name", "--sample-results-root"),
         "script/post_processing/symlink_final_result.sh": ("--sample-manifest-name", "--final-results-dir"),
     }
@@ -512,6 +1026,7 @@ def validate_scripts() -> None:
         REPO / "script/main/run_cut_tag.sh",
         REPO / "script/main/run_peak_calling.sh",
         REPO / "script/main/run_spike_in.sh",
+        REPO / "script/post_processing/run_QC.sh",
     ]
     checked_calls = 0
     for caller in callers:
@@ -619,10 +1134,12 @@ def validate_terminology() -> None:
 
 def main() -> int:
     try:
+        validate_repository_hygiene()
         validate_csv()
         validate_yaml_examples()
         validate_expected_output_manifests()
         validate_pipeline_config()
+        validate_containers()
         validate_run_nf()
         validate_nf_tests()
         validate_scripts()

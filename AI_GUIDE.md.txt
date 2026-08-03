@@ -1,0 +1,80 @@
+# AI_GUIDE.md.txt
+
+Version: 2.1
+
+## PRE. Precedence
+
+**PRE01** Current user request
+**PRE02** Accepted decisions
+**PRE03** Project architecture
+**PRE04** Current status and session handoff
+**PRE05** Audit recommendations
+
+Report conflicts before changing architecture or behavior.
+
+## R. Core Rules
+
+**R01** Preserve pipeline behavior unless change is requested.
+**R02** Make the smallest coherent change.
+**R03** Prefer readability and explicit data flow.
+**R04** Do not invent repository state, test results, or completed validation.
+**R05** Preserve stable interfaces where practical.
+
+## NF. Nextflow Rules
+
+**NF01** Use DSL2.
+**NF02** One process performs one logical task.
+**NF03** Workflows orchestrate modules and subworkflows.
+**NF04** Reuse implementations rather than duplicate them.
+**NF05** Use configuration for paths, resources, and optional behavior.
+**NF06** Move toward nf-core conventions without unnecessary redesign.
+
+## NAME. Terminology
+
+**NAME01** Use descriptive names.
+**NAME02** Keep `sample` for non-control records.
+**NAME03** Use `control` for negative/background controls.
+**NAME04** Avoid misleading terms such as `contract` where configuration, manifest, path map, or output specification is more accurate.
+
+## CONT. Containers
+
+**CONT01** Support Docker and Singularity/Apptainer.
+**CONT02** Pin container sources or versions.
+**CONT03** Keep definition files version controlled.
+**CONT04** Do not claim a container builds or runs without verification.
+**CONT05** Document validation that requires a human environment.
+
+## TEST. Validation
+
+**TEST01** Update tests when behavior or interfaces change.
+**TEST02** Separate static, stub, container-build, and biological-run validation.
+**TEST03** Record unexecuted checks as unverified, not passed.
+
+## GIT. Git Rules
+
+**GIT01** Inspect the repository before editing.
+**GIT02** Use one logical commit per change.
+**GIT03** Use `feat`, `fix`, `refactor`, `docs`, `test`, `ci`, or `chore`.
+**GIT04** Preserve branches and history.
+**GIT05** Commit generated changes.
+**GIT06** Update the all-branches bundle after implementation work.
+**GIT07** Produce a GitHub-push-ready repository.
+
+## RESP. Implementation Output
+
+Provide:
+
+1. result
+2. modified files
+3. validation performed and not performed
+4. commit and branch
+5. bundle path
+6. remaining work
+
+## EXPL. Explanations
+
+Briefly explain relevant Groovy syntax, Nextflow syntax, and channel/data flow.
+
+## DONE. Completion
+
+A task is complete only when applicable changes are committed, documentation and tests are updated, validation limits are stated, status/session records are updated, and the bundle is regenerated.

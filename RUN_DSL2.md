@@ -1,8 +1,10 @@
 # Stage 3 DSL2 runner
 
-`run.nf` is the orchestration layer for the CUT&Tag migration. It accepts CSV
-or YAML sample metadata, resolves pipeline configuration, and writes a sample
-run manifest containing exact paths for the retained shell scripts.
+`run.nf` is the sole supported workflow entry point for the CUT&Tag migration.
+It accepts CSV or YAML sample metadata, resolves pipeline configuration, and
+writes a sample run manifest containing exact paths for the retained shell
+scripts. Supported debug profiles are documented in `debug/README.md`; there
+is no second debug workflow.
 
 ## 1. Sample input
 
@@ -37,7 +39,9 @@ accepted.
 
 Compatibility aliases remain accepted for earlier samplesheets, including
 `group`, `replicate`, `is_tf`, `skip_trimmed`, `spikein`, and
-`pool_replicates`. New files should use the canonical columns above.
+`pool_replicates`. New files should use the canonical columns above. Unknown
+columns/keys are rejected, and only one populated alias may be supplied for a
+canonical field; for example, do not populate both `id` and `sample`.
 
 A `control` record represents a negative or blank control used to correct
 background or non-specific binding. Non-control records remain `role: sample`.
@@ -64,9 +68,11 @@ Stage 3 separates canonical defaults from run-specific overrides.
 | `analysis_defaults` | `analysis` | Genome ID and numeric analysis parameters |
 
 Override maps can be partial. Unknown keys, empty values, absolute output
-paths, traversal segments, unsafe identifiers, duplicate rendered outputs,
-missing sample/replicate-group identity tokens, and unresolved placeholders
-fail before sample tasks are scheduled.
+paths, traversal segments, unsafe identifiers, duplicate rendered files,
+files that shadow another file or directory, missing sample/replicate-group
+identity tokens, and unresolved placeholders fail before sample tasks are
+scheduled. Integer analysis values use signed 64-bit parsing so the default
+human effective-genome size is accepted without 32-bit overflow.
 
 ### Output-directory scopes
 
@@ -80,7 +86,10 @@ fail before sample tasks are scheduled.
 | final-result `*_dir` keys | rendered final-results directory |
 
 Every directory key ends in `_dir`; directory templates end in `_dir_template`.
-The removed `final_peak` setting had no effect and is no longer exposed.
+The final segment of `sample_dir_template` must contain `{sample}` because
+post-processing stages completed sample directories by basename. Thus
+`cohort/{sample}` is valid, while `{sample}/results` is rejected. The removed
+`final_peak` setting had no effect and is no longer exposed.
 
 ### Reference assets
 
@@ -96,6 +105,11 @@ reference_assets:
 ```
 
 Bowtie2 index values are prefixes, not necessarily standalone files.
+
+The repository does not bundle a complete biological reference package.
+Provide `--ref_dir` and any necessary `reference_assets` overrides as described
+in [`ref/README.md`](ref/README.md). Tracked workstation-specific symlinks are
+rejected by repository validation.
 
 ### Filename templates
 
@@ -181,7 +195,49 @@ Configured root paths are preserved with `publishDir saveAs` closures. Pooled
 and IDR tasks preserve each output basename beneath the configured
 replicate-group directory.
 
-## 5. Tests
+## 5. Singularity and Apptainer execution
+
+All five Stage 3 processes currently use the shared image configured in
+`conf/containers.config`. The default is the project-local absolute path
+`containers/images/cut-tag-pipeline-0.3.1dev.sif`. Build it from the repository
+root with one of the following commands:
+
+```bash
+mkdir -p containers/images
+apptainer build containers/images/cut-tag-pipeline-0.3.1dev.sif \
+  containers/cut_tag_pipeline.def
+```
+
+```bash
+mkdir -p containers/images
+singularity build containers/images/cut-tag-pipeline-0.3.1dev.sif \
+  containers/cut_tag_pipeline.def
+```
+
+Then select the matching Nextflow profile:
+
+```bash
+nextflow run run.nf \
+  -profile apptainer \
+  --input config/run.example.csv \
+  --ref_dir /absolute/path/to/reference_bundle \
+  --outdir results
+```
+
+Use `-profile singularity` for SingularityCE. Override the image without editing
+the configuration by passing `--container_image /absolute/path/to/image.sif`.
+When combining a fixture and a runtime profile, put the runtime profile last,
+for example `-profile test_actual,apptainer`. The fixture-only profiles disable
+all container engines when used alone, preserving their previous host-based
+behavior.
+
+The optional `run_rose2=true` path is outside the supplied image and requires a
+custom pinned image. See `containers/README.md`. Definition syntax and profile
+wiring are statically checked; image build, `%test`, containerized Nextflow, and
+biological execution remain unverified until run on a host with the required
+runtime and reference assets.
+
+## 6. Tests
 
 ```bash
 ./tests/run_tests.sh

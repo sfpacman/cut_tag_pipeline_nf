@@ -44,7 +44,7 @@ bowtie2 --mm -p "${threads}" --end-to-end --very-sensitive \
     -x "${index_prefix}" -1 "${fastq1}" -2 "${fastq2}" 2> "${log_file}" \
     | samtools view -1 -F 0x04 -b -S /dev/stdin > "${output_bam}"
 
-samtools view -L "${included_regions_bed}" -o "${tmp_bam}" "${output_bam}"
+samtools view -b -L "${included_regions_bed}" -o "${tmp_bam}" "${output_bam}"
 mv "${tmp_bam}" "${output_bam}"
 
 samtools view -F 0x04 "${output_bam}" \

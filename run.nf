@@ -37,7 +37,8 @@ def parseInteger(value, defaultValue, fieldName, minimum) {
     def candidate = value == null || value.toString().trim().isEmpty() ? defaultValue : value
     def parsed = null
     try {
-        parsed = candidate.toString().toInteger()
+        // Effective genome sizes can exceed Java's signed 32-bit integer range.
+        parsed = candidate.toString().toLong()
     }
     catch (Exception ignored) {
         throw new IllegalArgumentException("${fieldName} must be an integer; received '${value}'")
@@ -67,12 +68,18 @@ def parseDecimal(value, defaultValue, fieldName, minimum, maximum) {
 }
 
 
-def firstPresent(raw, fieldNames) {
-    def fieldName = fieldNames.find { candidate ->
+def firstPresent(raw, fieldNames, canonicalFieldName) {
+    def populatedFields = fieldNames.findAll { candidate ->
         def value = raw[candidate]
         value != null && !value.toString().trim().isEmpty()
     }
-    return fieldName == null ? null : raw[fieldName]
+    if (populatedFields.size() > 1) {
+        throw new IllegalArgumentException(
+            "${canonicalFieldName} was supplied through multiple columns/keys: " +
+            populatedFields.join(', ')
+        )
+    }
+    return populatedFields ? raw[populatedFields[0]] : null
 }
 
 
@@ -183,6 +190,43 @@ def parentDirectories(relativeFiles) {
         def parent = java.nio.file.Paths.get(relativeFile).getParent()
         parent == null ? null : parent.toString().replace('\\', '/')
     }.findAll { parent -> parent != null }.unique().sort()
+}
+
+
+def validateOutputPathTopology(filePaths, directoryPaths, context) {
+    def duplicatePaths = filePaths
+        .groupBy { key, value -> value }
+        .findAll { path, entries -> entries.size() > 1 }
+    if (duplicatePaths) {
+        throw new IllegalArgumentException(
+            "${context} output templates render to duplicate file paths: " +
+            duplicatePaths.keySet().sort()
+        )
+    }
+
+    def blockingPaths = []
+    filePaths.each { fileKey, filePath ->
+        filePaths.each { otherFileKey, otherFilePath ->
+            if (fileKey != otherFileKey && otherFilePath.startsWith("${filePath}/")) {
+                blockingPaths.add(
+                    "${fileKey} (${filePath}) blocks ${otherFileKey} (${otherFilePath})"
+                )
+            }
+        }
+        directoryPaths.each { directoryKey, directoryPath ->
+            if (directoryPath == filePath || directoryPath.startsWith("${filePath}/")) {
+                blockingPaths.add(
+                    "${fileKey} (${filePath}) blocks ${directoryKey} (${directoryPath})"
+                )
+            }
+        }
+    }
+    if (blockingPaths) {
+        throw new IllegalArgumentException(
+            "${context} output paths contain blocking file conflicts: " +
+            blockingPaths.unique().sort().join('; ')
+        )
+    }
 }
 
 
@@ -342,11 +386,6 @@ def resolvePipelineConfig(
         analysisKeys
     )
 
-    if (!directoryValues.sample_dir_template.toString().contains('{sample}')) {
-        throw new IllegalArgumentException(
-            "output_directories.sample_dir_template must contain the '{sample}' placeholder"
-        )
-    }
     if (!directoryValues.replicate_group_dir_template.toString().contains('{replicate_group}')) {
         throw new IllegalArgumentException(
             "output_directories.replicate_group_dir_template must contain the " +
@@ -389,6 +428,17 @@ def resolvePipelineConfig(
         directories[key] = requireRelativePath(
             directoryValues[key],
             "output_directories.${key}"
+        )
+    }
+
+    def stagedSampleDirName = java.nio.file.Paths
+        .get(directories.sample_dir_template)
+        .getFileName()
+        .toString()
+    if (!stagedSampleDirName.contains('{sample}')) {
+        throw new IllegalArgumentException(
+            "output_directories.sample_dir_template must contain the '{sample}' placeholder " +
+            'in its final path segment so post-processing can stage sample directories uniquely'
         )
     }
 
@@ -529,27 +579,23 @@ def buildSampleOutputPaths(sampleId, resolvedConfig) {
         spike_aligner_log      : joinRelativePath(resolvedConfig.directories.alignment_log_dir, names.spike_aligner_log)
     ]
 
-    def collisions = files.groupBy { key, value -> value }.findAll { path, entries -> entries.size() > 1 }
-    if (collisions) {
-        throw new IllegalArgumentException(
-            "Sample '${sampleId}' output templates render to duplicate paths: ${collisions.keySet().sort()}"
-        )
-    }
+    def sampleDirectories = [
+        fastqc            : resolvedConfig.directories.fastqc_dir,
+        trimmed_reads     : resolvedConfig.directories.trimmed_reads_dir,
+        bam               : resolvedConfig.directories.bam_dir,
+        bedgraph          : resolvedConfig.directories.bedgraph_dir,
+        alignment_logs    : resolvedConfig.directories.alignment_log_dir,
+        duplicate_metrics : resolvedConfig.directories.duplicate_metrics_dir,
+        macs2             : resolvedConfig.directories.macs2_dir,
+        seacr             : resolvedConfig.directories.seacr_dir,
+        rose2             : resolvedConfig.directories.rose2_dir,
+        qc_summary        : resolvedConfig.directories.qc_summary_dir
+    ]
+    validateOutputPathTopology(files, sampleDirectories, "Sample '${sampleId}'")
 
     return [
         sample_dir : sampleDir,
-        directories: [
-            fastqc            : resolvedConfig.directories.fastqc_dir,
-            trimmed_reads     : resolvedConfig.directories.trimmed_reads_dir,
-            bam               : resolvedConfig.directories.bam_dir,
-            bedgraph          : resolvedConfig.directories.bedgraph_dir,
-            alignment_logs    : resolvedConfig.directories.alignment_log_dir,
-            duplicate_metrics : resolvedConfig.directories.duplicate_metrics_dir,
-            macs2             : resolvedConfig.directories.macs2_dir,
-            seacr             : resolvedConfig.directories.seacr_dir,
-            rose2             : resolvedConfig.directories.rose2_dir,
-            qc_summary        : resolvedConfig.directories.qc_summary_dir
-        ],
+        directories: sampleDirectories,
         files      : files
     ]
 }
@@ -589,13 +635,7 @@ def buildReplicateGroupOutputPaths(replicateGroup, resolvedConfig) {
             false
         )
     ]
-    def collisions = files.groupBy { key, value -> value }.findAll { path, entries -> entries.size() > 1 }
-    if (collisions) {
-        throw new IllegalArgumentException(
-            "Replicate group '${replicateGroup}' output templates render to duplicate paths: " +
-            collisions.keySet().sort()
-        )
-    }
+    validateOutputPathTopology(files, [:], "Replicate group '${replicateGroup}'")
 
     return [
         replicate_group_dir: replicateGroupDir,
@@ -614,7 +654,7 @@ def buildRunOutputPaths(resolvedConfig) {
         postProcessingDir,
         resolvedConfig.directories.final_results_dir
     )
-    return [
+    def paths = [
         post_processing_dir        : postProcessingDir,
         sample_results_dir         : sampleResultsDir,
         final_results_dir          : finalResultsDir,
@@ -631,6 +671,14 @@ def buildRunOutputPaths(resolvedConfig) {
         run_summary                : joinRelativePath(postProcessingDir, resolvedConfig.filename_templates.run_summary),
         sample_manifest_name       : resolvedConfig.filename_templates.sample_manifest
     ]
+    def runFiles = [
+        final_qc_summary  : paths.final_qc_summary,
+        final_frip_summary: paths.final_frip_summary,
+        run_summary       : paths.run_summary
+    ]
+    def runDirectories = paths.findAll { key, value -> key.toString().endsWith('_dir') }
+    validateOutputPathTopology(runFiles, runDirectories, 'Run-level')
+    return paths
 }
 
 
@@ -641,6 +689,26 @@ def normaliseSamples(rawSamples, defaults) {
         )
     }
 
+    def sampleFieldAliases = [
+        id                            : ['id', 'sample', 'sample_name'],
+        role                          : ['role', 'sample_role'],
+        replicate_group               : ['replicate_group', 'group', 'sample_group_name'],
+        replicate_number              : ['replicate_number', 'replicate', 'rep'],
+        fastq_1                       : ['fastq_1', 'fastq1', 'r1'],
+        fastq_2                       : ['fastq_2', 'fastq2', 'r2'],
+        peak_caller                   : ['peak_caller', 'peakcaller'],
+        control_id                    : ['control_id', 'control'],
+        is_transcription_factor       : ['is_transcription_factor', 'is_tf'],
+        skip_trimming                 : ['skip_trimming', 'skip_trimmed'],
+        run_rose2                     : ['run_rose2'],
+        use_spike_in                  : ['use_spike_in', 'spikein'],
+        include_in_pooled_peak_calling: [
+            'include_in_pooled_peak_calling',
+            'pool_replicates'
+        ]
+    ]
+    def allowedSampleFields = sampleFieldAliases.values().flatten().toSet()
+
     def seenIds = new java.util.LinkedHashSet()
     def records = rawSamples.collectWithIndex { raw, index ->
         if (!(raw instanceof Map)) {
@@ -649,13 +717,24 @@ def normaliseSamples(rawSamples, defaults) {
             )
         }
 
-        def idValue = firstPresent(raw, ['id', 'sample', 'sample_name'])
+        def unknownFields = raw.keySet()
+            .collect { key -> key == null ? '<unnamed>' : key.toString().trim() }
+            .findAll { key -> !key || !(key in allowedSampleFields) }
+            .unique()
+            .sort()
+        if (unknownFields) {
+            throw new IllegalArgumentException(
+                "samples[${index}] contains unknown columns/keys: ${unknownFields.join(', ')}"
+            )
+        }
+
+        def idValue = firstPresent(raw, sampleFieldAliases.id, "samples[${index}].id")
         def id = requireSafeIdentifier(idValue, "samples[${index}].id")
         if (!seenIds.add(id)) {
             throw new IllegalArgumentException("Duplicate sample id '${id}'")
         }
 
-        def roleValue = firstPresent(raw, ['role', 'sample_role'])
+        def roleValue = firstPresent(raw, sampleFieldAliases.role, "samples[${index}].role")
         def role = (roleValue ?: 'sample').toString().trim().toLowerCase()
         if (!(role in ['control', 'sample'])) {
             throw new IllegalArgumentException("Sample '${id}' role must be 'control' or 'sample'")
@@ -663,14 +742,19 @@ def normaliseSamples(rawSamples, defaults) {
 
         def replicateGroupValue = firstPresent(
             raw,
-            ['replicate_group', 'group', 'sample_group_name']
+            sampleFieldAliases.replicate_group,
+            "samples[${index}].replicate_group"
         )
         def replicateGroup = requireSafeIdentifier(
             replicateGroupValue ?: id,
             "samples[${index}].replicate_group"
         )
 
-        def replicateNumberValue = firstPresent(raw, ['replicate_number', 'replicate', 'rep'])
+        def replicateNumberValue = firstPresent(
+            raw,
+            sampleFieldAliases.replicate_number,
+            "samples[${index}].replicate_number"
+        )
         def replicateNumber = parseInteger(
             replicateNumberValue,
             1,
@@ -678,19 +762,35 @@ def normaliseSamples(rawSamples, defaults) {
             1
         )
 
-        def fastq1 = firstPresent(raw, ['fastq_1', 'fastq1', 'r1'])?.toString()?.trim()
-        def fastq2 = firstPresent(raw, ['fastq_2', 'fastq2', 'r2'])?.toString()?.trim()
+        def fastq1 = firstPresent(
+            raw,
+            sampleFieldAliases.fastq_1,
+            "samples[${index}].fastq_1"
+        )?.toString()?.trim()
+        def fastq2 = firstPresent(
+            raw,
+            sampleFieldAliases.fastq_2,
+            "samples[${index}].fastq_2"
+        )?.toString()?.trim()
         if (!fastq1 || !fastq2) {
             throw new IllegalArgumentException("Sample '${id}' requires fastq_1 and fastq_2")
         }
 
-        def peakCallerValue = firstPresent(raw, ['peak_caller', 'peakcaller'])
+        def peakCallerValue = firstPresent(
+            raw,
+            sampleFieldAliases.peak_caller,
+            "samples[${index}].peak_caller"
+        )
         def peakCaller = (peakCallerValue ?: defaults.peak_caller).toString().trim().toLowerCase()
         if (!(peakCaller in ['macs2', 'seacr'])) {
             throw new IllegalArgumentException("Sample '${id}' peak_caller must be 'macs2' or 'seacr'")
         }
 
-        def controlId = firstPresent(raw, ['control_id', 'control'])?.toString()?.trim()
+        def controlId = firstPresent(
+            raw,
+            sampleFieldAliases.control_id,
+            "samples[${index}].control_id"
+        )?.toString()?.trim()
         if (role == 'sample' && !controlId) {
             throw new IllegalArgumentException("Sample '${id}' requires control_id")
         }
@@ -707,27 +807,47 @@ def normaliseSamples(rawSamples, defaults) {
             control_id                      : controlId,
             peak_caller                     : peakCaller,
             is_transcription_factor         : parseBoolean(
-                firstPresent(raw, ['is_transcription_factor', 'is_tf']),
+                firstPresent(
+                    raw,
+                    sampleFieldAliases.is_transcription_factor,
+                    "samples[${index}].is_transcription_factor"
+                ),
                 defaults.is_transcription_factor,
                 "samples[${index}].is_transcription_factor"
             ),
             skip_trimming                   : parseBoolean(
-                firstPresent(raw, ['skip_trimming', 'skip_trimmed']),
+                firstPresent(
+                    raw,
+                    sampleFieldAliases.skip_trimming,
+                    "samples[${index}].skip_trimming"
+                ),
                 defaults.skip_trimming,
                 "samples[${index}].skip_trimming"
             ),
             run_rose2                       : parseBoolean(
-                raw.run_rose2,
+                firstPresent(
+                    raw,
+                    sampleFieldAliases.run_rose2,
+                    "samples[${index}].run_rose2"
+                ),
                 defaults.run_rose2,
                 "samples[${index}].run_rose2"
             ),
             use_spike_in                    : parseBoolean(
-                firstPresent(raw, ['use_spike_in', 'spikein']),
+                firstPresent(
+                    raw,
+                    sampleFieldAliases.use_spike_in,
+                    "samples[${index}].use_spike_in"
+                ),
                 defaults.use_spike_in,
                 "samples[${index}].use_spike_in"
             ),
             include_in_pooled_peak_calling  : parseBoolean(
-                firstPresent(raw, ['include_in_pooled_peak_calling', 'pool_replicates']),
+                firstPresent(
+                    raw,
+                    sampleFieldAliases.include_in_pooled_peak_calling,
+                    "samples[${index}].include_in_pooled_peak_calling"
+                ),
                 defaults.include_in_pooled_peak_calling,
                 "samples[${index}].include_in_pooled_peak_calling"
             )

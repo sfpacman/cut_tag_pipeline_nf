@@ -1,0 +1,52 @@
+Bootstrap: docker
+From: mambaorg/micromamba@sha256:0d2870c1159dfb0c285e1c942c68385cd1110255cc9551838a29e48793e21af1
+
+%labels
+    org.opencontainers.image.title "CUT&Tag pipeline Stage 3 runtime"
+    org.opencontainers.image.version "0.3.1dev"
+    org.opencontainers.image.base.name "docker.io/mambaorg/micromamba:1.5.8-jammy"
+    org.opencontainers.image.base.digest "sha256:0d2870c1159dfb0c285e1c942c68385cd1110255cc9551838a29e48793e21af1"
+    org.opencontainers.image.description "Pinned runtime for the five coarse CUT&Tag Nextflow DSL2 processes"
+
+%files
+    containers/environment.yml /tmp/cut-tag-environment.yml
+
+%post
+    set -eu
+
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    /bin/micromamba config set channel_priority strict
+    /bin/micromamba install --yes --name base --file /tmp/cut-tag-environment.yml
+    /bin/micromamba clean --all --yes
+    rm -f /tmp/cut-tag-environment.yml
+
+%environment
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    export PATH=/opt/conda/bin:${PATH}
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+
+%test
+    set -eu
+
+    for executable in \
+        fastqc trimmomatic bowtie2 samtools picard bamCoverage bedtools \
+        macs2 SEACR_1.3.sh idr Rscript python
+    do
+        command -v "${executable}" >/dev/null
+    done
+
+    fastqc --version
+    trimmomatic -version
+    bowtie2 --version
+    samtools --version
+    picard --version
+    bamCoverage --version
+    bedtools --version
+    macs2 --version
+    idr --version
+    python --version
+    Rscript -e 'stopifnot(as.character(packageVersion("R.utils")) == "2.12.3")'
+    Rscript -e 'stopifnot(as.character(packageVersion("dplyr")) == "1.1.3")'
+    Rscript -e 'stopifnot(as.character(packageVersion("rtracklayer")) == "1.62.0")'
+    Rscript -e 'stopifnot(as.character(packageVersion("chromVAR")) == "1.24.0")'
