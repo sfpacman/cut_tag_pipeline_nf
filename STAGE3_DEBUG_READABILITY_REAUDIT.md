@@ -78,3 +78,40 @@ architectural work includes splitting `run.nf` and the monolithic sample wrapper
 into atomic DSL2 modules/subworkflows, adding schema-driven parameter and
 samplesheet validation, attaching containers and software-version reporting,
 adding module-level nf-tests, and integrating MultiQC.
+
+## Container implementation follow-up — 2026-08-02
+
+- Branch: `feat/version-pinned-containers`
+- Base: `26aa706` (`fix/stage3-p1-debug-readability`)
+- Implementation commit: `ae7a8e3`
+- Scope: container definition, runtime profiles, static validation, and documentation only
+
+The implementation keeps `run.nf`, the five process bodies, sample/control
+dependencies, output paths, and biological options unchanged. One shared image
+is used because the retained wrappers still aggregate multiple tools.
+
+| ID | Finding or requirement | Resolution | Status |
+|---|---|---|---:|
+| CNT-DEF-01 | No version-controlled Singularity/Apptainer definition was present | Added one shared definition with a digest-pinned micromamba base and exact direct package versions in `containers/environment.yml` | **CLOSED — STATIC** |
+| CNT-MAP-01 | No process-to-container mapping or execution profiles were present | Added `conf/containers.config`, mapped all five named processes, and added opt-in `singularity` and `apptainer` profiles | **CLOSED — STATIC** |
+| CNT-BEHAVIOR-01 | Container integration must not alter the existing workflow or fixture defaults | Left `run.nf` and wrappers unchanged; existing host profiles remain host-based when used alone; static and fixture smoke checks pass | **CLOSED — STATIC/FIXTURE** |
+| CNT-PIN-01 | Direct runtime dependencies needed explicit versions | Pinned the base image by OCI digest and every direct Conda package to an exact version; documented that transitive resolution still occurs at build time | **CLOSED — STATIC** |
+| CNT-BUILD-01 | The definition must build and pass `%test` under SingularityCE and Apptainer | Neither runtime is installed in the implementation environment; no image was built | **UNVERIFIED** |
+| CNT-RUN-01 | The pipeline must execute with both runtime profiles | Nextflow and nf-test are unavailable, so containerized workflow tests were not run | **UNVERIFIED** |
+| CNT-BIO-01 | A biological run must confirm tool and reference compatibility | Complete reference assets and a verified image are not available here | **UNVERIFIED** |
+| CNT-ROSE2-01 | The optional ROSE2 branch lacks an accepted pinned source | Excluded it from the shared image and documented the required custom-image override | **DEFERRED** |
+
+### Container verification performed
+
+| Check | Result |
+|---|---:|
+| `python3 -m py_compile tests/validate_repository.py` | **PASS** |
+| `python3 tests/validate_repository.py` | **PASS** |
+| `bash tests/smoke_actual_fixtures.sh` | **PASS** — 105 non-empty outputs |
+| `bash tests/run_tests.sh` | **PASS for available static/fixture checks; SKIP for Nextflow/nf-test** |
+| `git diff --check` | **PASS** |
+| Conda dependency solve | **NOT RUN / UNVERIFIED** |
+| SingularityCE image build and `%test` | **NOT RUN / UNVERIFIED** — runtime unavailable |
+| Apptainer image build and `%test` | **NOT RUN / UNVERIFIED** — runtime unavailable |
+| Containerized Nextflow execution | **NOT RUN / UNVERIFIED** — Nextflow unavailable |
+| Biological execution | **NOT RUN / UNVERIFIED** — image and reference assets unavailable |

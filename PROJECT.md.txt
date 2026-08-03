@@ -1,0 +1,66 @@
+# PROJECT.md.txt
+
+Version: 1.2
+
+## PRJ. Project
+
+**PRJ01** CUT&Tag Nextflow DSL2 Pipeline
+**PRJ02** Preserve existing pipeline behavior while migrating toward a modular, reproducible, nf-core-compatible workflow.
+
+## SCP. Scope
+
+**SCP01** Nextflow DSL2 orchestration
+**SCP02** CSV/YAML sample configuration
+**SCP03** Configurable paths, filenames, references, and runtime values
+**SCP04** Docker and Singularity/Apptainer execution
+**SCP05** Automated validation and documentation
+**SCP90** No new biological algorithms unless requested
+**SCP91** No intentional result changes without approval
+
+## WF. Workflow
+
+**WF01** Parse and validate input configuration
+**WF02** Build the sample execution plan
+**WF03** Run negative/background controls
+**WF04** Run samples after required controls
+**WF05** Run pooled replicate peak calling
+**WF06** Run IDR and post-processing when enabled
+**WF07** Publish configured outputs and reports
+
+## ARC. Architecture
+
+**ARC01** DSL2 workflows orchestrate reusable processes/modules
+**ARC02** One process should perform one logical task
+**ARC03** Inputs and outputs should be explicit
+**ARC04** Configuration replaces hard-coded paths and resources
+**ARC05** Existing public interfaces remain stable unless intentionally revised
+
+## DATA. Terminology
+
+**DATA01** `sample` remains the standard non-control role
+**DATA02** `control` means a negative or background control
+**DATA03** Samples reference controls through `control_id`
+**DATA04** Replicate groups drive pooled peak calling
+
+## OUT. Outputs
+
+**OUT01** Output directories and filenames are configurable
+**OUT02** Output paths are deterministic and safe
+**OUT03** Results are organized by sample, replicate group, and processing stage
+**OUT04** Generated manifests record resolved run metadata and paths
+
+## PLT. Platforms
+
+**PLT01** Linux
+**PLT02** Docker
+**PLT03** Singularity
+**PLT04** Apptainer
+
+## DOC. Context Files
+
+**DOC01** `PROJECT.md.txt` — stable architecture
+**DOC02** `AI_GUIDE.md.txt` — implementation rules
+**DOC03** `STATUS.md.txt` — verified current state
+**DOC04** `DECISIONS.md.txt` — accepted decisions
+**DOC05** `AUDIT.md.txt` — findings and recommendations
+**DOC06** `SESSION.md.txt` — current handoff

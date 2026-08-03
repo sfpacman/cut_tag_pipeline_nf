@@ -1,0 +1,48 @@
+# SESSION.md.txt
+
+Updated: 2026-08-02
+
+Repo: `cut_tag_pipeline_dsl2-stage3-containers`
+Branch: `feat/version-pinned-containers`
+Base: `26aa706`
+Implementation commit: `ae7a8e3`
+
+Task: Version-pinned Singularity/Apptainer definitions and pipeline integration.
+
+Implemented:
+
+* shared definition: `containers/cut_tag_pipeline.def`
+* exact direct package pins: `containers/environment.yml`
+* five process selectors: `conf/containers.config`
+* opt-in `singularity` and `apptainer` profiles
+* static container regression checks and usage documentation
+
+Verified:
+
+* `python3 tests/validate_repository.py` — PASS
+* `bash tests/smoke_actual_fixtures.sh` — PASS, 105 non-empty outputs
+* `bash tests/run_tests.sh` — available checks PASS; Nextflow/nf-test SKIP
+* `python3 -m py_compile tests/validate_repository.py` — PASS
+* `git diff --check` — PASS
+
+Unverified:
+
+* Conda dependency solve
+* SingularityCE/Apptainer image build and `%test`
+* containerized Nextflow execution
+* biological execution
+
+Limits:
+
+* SingularityCE, Apptainer, Docker/Podman, Nextflow, and nf-test are unavailable here.
+* The supplied files and bundle did not contain a prior `DECISIONS.md.txt`.
+* Optional `run_rose2=true` requires a custom pinned image.
+
+Next:
+
+1. Build the SIF with both target runtimes.
+2. Run `%test` and record the SIF checksum.
+3. Run `test_stub` and `test_actual` with each runtime profile.
+4. Run biological validation with complete reference assets.
+
+Resume: container build/runtime validation

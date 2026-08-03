@@ -1,0 +1,221 @@
+# STATUS.md.txt
+
+Updated: 2026-08-02
+
+Allowed states: `PLANNED`, `IN_PROGRESS`, `REVIEW`, `BLOCKED`, `COMPLETE`, `DEFERRED`, `NOT_APPLICABLE`
+
+## REPO01
+
+Component: Repository
+
+State: REVIEW
+
+Evidence:
+
+* Branch `feat/version-pinned-containers`
+* Base `26aa706`
+* Container implementation commit `ae7a8e3`
+
+Notes:
+
+* All restored branches and remote-tracking refs remain present.
+* Updated all-branches bundle is generated after the handoff commit.
+
+## WF01
+
+Component: Stage 3 DSL2 workflow
+
+State: REVIEW
+
+Evidence:
+
+* `run.nf`
+* `nextflow.config`
+* Stage 3 validation records
+
+Notes:
+
+* The five-process data flow and retained wrappers are unchanged.
+* Biological execution remains environment-dependent.
+
+## CFG01
+
+Component: CSV/YAML configuration
+
+State: REVIEW
+
+Evidence:
+
+* `run.nf`
+* `nextflow.config`
+* `config/`
+* `tests/validate_repository.py`
+
+Notes:
+
+* Sample/control dependencies and configurable output naming are unchanged.
+
+## OUT01
+
+Component: Output configuration
+
+State: REVIEW
+
+Evidence:
+
+* `nextflow.config`
+* Stage 3 tests and documentation
+
+Notes:
+
+* Output directories and filename templates remain configuration-driven.
+
+## CNT01
+
+Component: Docker
+
+State: DEFERRED
+
+Evidence:
+
+* `containers/cut_tag_pipeline.def`
+
+Notes:
+
+* The definition uses a digest-pinned OCI base image.
+* A pipeline Docker profile or built Docker image was not added or validated in this task.
+
+## CNT02
+
+Component: Singularity definition and profile
+
+State: REVIEW
+
+Evidence:
+
+* `containers/cut_tag_pipeline.def`
+* `containers/environment.yml`
+* `conf/containers.config`
+* `nextflow.config`
+* `tests/validate_repository.py`
+
+Notes:
+
+* Base image and direct package versions are pinned.
+* Static definition/profile validation passed.
+* Image build, `%test`, and SingularityCE execution are unverified.
+
+## CNT03
+
+Component: Apptainer compatibility and profile
+
+State: REVIEW
+
+Evidence:
+
+* `containers/cut_tag_pipeline.def`
+* `conf/containers.config`
+* `nextflow.config`
+* `containers/README.md`
+
+Notes:
+
+* The shared definition and Apptainer profile passed static validation.
+* Apptainer build and execution are unverified.
+
+## CNT04
+
+Component: Container validation
+
+State: REVIEW
+
+Evidence:
+
+* `tests/validate_repository.py`
+* `tests/README.md`
+* `STAGE3_DEBUG_READABILITY_REAUDIT.md`
+
+Notes:
+
+* Static pin, definition, process-selector, and profile checks passed.
+* Conda solve, image build, image `%test`, and containerized workflow execution are unverified.
+
+## CNT05
+
+Component: Optional ROSE2 container dependency
+
+State: DEFERRED
+
+Evidence:
+
+* `containers/README.md`
+* `DECISIONS.md.txt`
+
+Notes:
+
+* No accepted version-pinned ROSE2 source is recorded.
+* `run_rose2=true` requires a custom image.
+
+## TST01
+
+Component: Static and fixture tests
+
+State: REVIEW
+
+Evidence:
+
+* `tests/validate_repository.py`
+* `tests/smoke_actual_fixtures.sh`
+* `tests/run_tests.sh`
+
+Notes:
+
+* Repository static validation passed.
+* Fixture smoke validation passed with 105 non-empty expected outputs.
+* Formal Nextflow/nf-test cases were skipped because both executables are unavailable.
+
+## TST02
+
+Component: Biological-data validation
+
+State: BLOCKED
+
+Evidence:
+
+* Existing validation documentation
+* `ref/README.md`
+
+Notes:
+
+* Requires built containers, complete tools, references, and a human execution environment.
+
+## NFC01
+
+Component: nf-core readiness
+
+State: IN_PROGRESS
+
+Evidence:
+
+* DSL2 migration and audit documents
+* Version-controlled container definition and profiles
+
+Notes:
+
+* Atomic modules, process-specific containers, software-version reporting, schema validation, nf-test, and MultiQC remain future work.
+
+## NEXT01
+
+Component: Immediate next task
+
+State: REVIEW
+
+Evidence:
+
+* `SESSION.md.txt`
+
+Notes:
+
+* Build the SIF with SingularityCE and Apptainer on a target host.
+* Run the definition `%test` section and containerized fixture profiles.
+* Record image checksums and resolve the optional ROSE2 source if that path is required.
