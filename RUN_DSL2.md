@@ -195,7 +195,49 @@ Configured root paths are preserved with `publishDir saveAs` closures. Pooled
 and IDR tasks preserve each output basename beneath the configured
 replicate-group directory.
 
-## 5. Tests
+## 5. Singularity and Apptainer execution
+
+All five Stage 3 processes currently use the shared image configured in
+`conf/containers.config`. The default is the project-local absolute path
+`containers/images/cut-tag-pipeline-0.3.1dev.sif`. Build it from the repository
+root with one of the following commands:
+
+```bash
+mkdir -p containers/images
+apptainer build containers/images/cut-tag-pipeline-0.3.1dev.sif \
+  containers/cut_tag_pipeline.def
+```
+
+```bash
+mkdir -p containers/images
+singularity build containers/images/cut-tag-pipeline-0.3.1dev.sif \
+  containers/cut_tag_pipeline.def
+```
+
+Then select the matching Nextflow profile:
+
+```bash
+nextflow run run.nf \
+  -profile apptainer \
+  --input config/run.example.csv \
+  --ref_dir /absolute/path/to/reference_bundle \
+  --outdir results
+```
+
+Use `-profile singularity` for SingularityCE. Override the image without editing
+the configuration by passing `--container_image /absolute/path/to/image.sif`.
+When combining a fixture and a runtime profile, put the runtime profile last,
+for example `-profile test_actual,apptainer`. The fixture-only profiles disable
+all container engines when used alone, preserving their previous host-based
+behavior.
+
+The optional `run_rose2=true` path is outside the supplied image and requires a
+custom pinned image. See `containers/README.md`. Definition syntax and profile
+wiring are statically checked; image build, `%test`, containerized Nextflow, and
+biological execution remain unverified until run on a host with the required
+runtime and reference assets.
+
+## 6. Tests
 
 ```bash
 ./tests/run_tests.sh

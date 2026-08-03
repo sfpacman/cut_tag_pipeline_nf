@@ -79,6 +79,27 @@ Each sample output directory contains a generated two-column TSV named
 The shell wrappers read this manifest instead of rebuilding paths from hidden
 folder conventions.
 
+## Singularity and Apptainer
+
+The current five coarse processes share one version-pinned runtime image. Build
+the common definition with either runtime from the repository root:
+
+```bash
+mkdir -p containers/images
+apptainer build containers/images/cut-tag-pipeline-0.3.1dev.sif \
+  containers/cut_tag_pipeline.def
+```
+
+Use `singularity build` in place of `apptainer build` for SingularityCE. Run
+the pipeline with `-profile apptainer` or `-profile singularity`. The image path
+can be replaced with `--container_image /absolute/path/to/image.sif`. Detailed
+build commands, direct package pins, profile-composition rules, and the ROSE2
+boundary are in [`containers/README.md`](containers/README.md).
+
+The definition and profile wiring are covered by static validation. No image
+build or containerized Nextflow execution is claimed until those commands run
+in an environment containing the selected runtime.
+
 ## Tests
 
 ```bash
@@ -127,12 +148,17 @@ In particular:
 
 The retained wrappers call FastQC, Trimmomatic, Bowtie2, samtools, Picard,
 deepTools, bedtools, MACS2, SEACR, IDR, R, and optional ROSE2/Coltron
-components. The legacy [`conda_env_no_build.yml`](conda_env_no_build.yml) is not
-a complete reproducible lock for all programs. A biological run also requires
-a complete adapter/reference bundle configured through `ref_dir` and
-`reference_assets`; the repository intentionally contains only the boundary
-documentation in [`ref/README.md`](ref/README.md), not machine-local symlinks.
+components. [`containers/cut_tag_pipeline.def`](containers/cut_tag_pipeline.def)
+pins the base image and direct packages used by the five active Nextflow
+processes. The optional ROSE2 path still requires a custom pinned image. The
+legacy [`conda_env_no_build.yml`](conda_env_no_build.yml) remains historical
+input rather than the supported container specification.
+
+A biological run also requires a complete adapter/reference bundle configured
+through `ref_dir` and `reference_assets`; the repository intentionally contains
+only the boundary documentation in [`ref/README.md`](ref/README.md), not
+machine-local symlinks.
 
 The next nf-core-oriented step is to split the monolithic sample wrapper into
-atomic modules with containers, software-version channels, schema validation,
-nf-test module cases, and MultiQC integration.
+atomic modules with process-specific containers, software-version channels,
+schema validation, nf-test module cases, and MultiQC integration.

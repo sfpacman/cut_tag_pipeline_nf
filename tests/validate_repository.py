@@ -19,6 +19,10 @@ REPO = Path(__file__).resolve().parents[1]
 CSV_FILE = REPO / "tests/data/samplesheet.csv"
 RUN_NF = REPO / "run.nf"
 NEXTFLOW_CONFIG = REPO / "nextflow.config"
+CONTAINER_CONFIG = REPO / "conf/containers.config"
+CONTAINER_DEFINITION = REPO / "containers/cut_tag_pipeline.def"
+CONTAINER_ENVIRONMENT = REPO / "containers/environment.yml"
+CONTAINER_DOCUMENTATION = REPO / "containers/README.md"
 
 
 class ValidationFailure(RuntimeError):
@@ -117,7 +121,7 @@ def validate_repository_hygiene() -> None:
         "Tracked symlinks are portable, repository-local, and resolve",
     )
 
-    source_suffixes = {".nf", ".config", ".sh", ".R", ".yaml", ".yml", ".wdl"}
+    source_suffixes = {".nf", ".config", ".def", ".sh", ".R", ".yaml", ".yml", ".wdl"}
     machine_path_pattern = re.compile(
         r"(?<![A-Za-z0-9_.-])/(?:media|home|mnt|scratch|data)(?:/[^\s\"']*)?"
     )
@@ -424,6 +428,183 @@ def validate_pipeline_config() -> None:
         effective_size <= 9_223_372_036_854_775_807,
         "Default effective genome size fits the signed 64-bit parser",
     )
+
+
+
+def profile_body(source: str, profile_name: str) -> str:
+    """Return a simple profile body from nextflow.config."""
+
+    match = re.search(
+        rf"(?ms)^    {re.escape(profile_name)} \{{\n(.*?)^    \}}$",
+        source,
+    )
+    if match is None:
+        raise ValidationFailure(f"nextflow.config defines the {profile_name} profile")
+    return match.group(1)
+
+
+def validate_containers() -> None:
+    """Validate pinned definitions and static Nextflow container wiring."""
+
+    required_paths = (
+        CONTAINER_CONFIG,
+        CONTAINER_DEFINITION,
+        CONTAINER_ENVIRONMENT,
+        CONTAINER_DOCUMENTATION,
+    )
+    for required_path in required_paths:
+        check(required_path.is_file(), f"{required_path.relative_to(REPO)} exists")
+
+    environment = yaml.safe_load(CONTAINER_ENVIRONMENT.read_text(encoding="utf-8"))
+    check(isinstance(environment, dict), "Container environment parses as a YAML mapping")
+    check(environment.get("name") == "base", "Container packages install into the micromamba base environment")
+    check(
+        environment.get("channels") == ["conda-forge", "bioconda", "nodefaults"],
+        "Container environment uses ordered conda-forge/Bioconda channels without defaults",
+    )
+
+    dependencies = environment.get("dependencies")
+    check(isinstance(dependencies, list) and dependencies, "Container environment declares dependencies")
+    check(
+        all(isinstance(dependency, str) for dependency in dependencies),
+        "Container environment contains only direct package pins",
+    )
+
+    parsed_dependencies: dict[str, str] = {}
+    for dependency in dependencies:
+        check(
+            dependency.count("=") == 1
+            and not any(operator in dependency for operator in ("<", ">", "!", "~", "*")),
+            f"Container dependency is exactly version-pinned: {dependency}",
+        )
+        package_name, package_version = dependency.split("=", 1)
+        check(package_name not in parsed_dependencies, f"Container package pin is unique: {package_name}")
+        parsed_dependencies[package_name] = package_version
+
+    expected_dependencies = {
+        "python": "3.9.18",
+        "numpy": "1.19.5",
+        "scipy": "1.9.3",
+        "fastqc": "0.12.1",
+        "trimmomatic": "0.39",
+        "bowtie2": "2.5.1",
+        "samtools": "1.17",
+        "picard": "3.1.0",
+        "openjdk": "20.0.0",
+        "deeptools": "3.5.4",
+        "bedtools": "2.31.0",
+        "macs2": "2.2.9.1",
+        "seacr": "1.3",
+        "idr": "2.0.4.2",
+        "r-base": "4.3.1",
+        "r-r.utils": "2.12.3",
+        "r-dplyr": "1.1.3",
+        "bioconductor-rtracklayer": "1.62.0",
+        "bioconductor-chromvar": "1.24.0",
+    }
+    check(
+        parsed_dependencies == expected_dependencies,
+        "Container environment contains the reviewed direct runtime package set",
+    )
+
+    definition = CONTAINER_DEFINITION.read_text(encoding="utf-8")
+    base_digest = "sha256:0d2870c1159dfb0c285e1c942c68385cd1110255cc9551838a29e48793e21af1"
+    check("Bootstrap: docker" in definition, "Container definition uses the OCI/Docker bootstrap agent")
+    check(
+        f"From: mambaorg/micromamba@{base_digest}" in definition,
+        "Container base image is pinned by immutable OCI digest",
+    )
+    check("1.5.8-jammy" in definition, "Container labels retain the human-readable base-image version")
+    check("latest" not in definition.lower(), "Container definition does not use a latest tag")
+    check(
+        "containers/environment.yml /tmp/cut-tag-environment.yml" in definition,
+        "Container definition installs the version-controlled environment file",
+    )
+    for section in ("%labels", "%files", "%post", "%environment", "%test"):
+        check(definition.count(section) == 1, f"Container definition has one {section} section")
+    check(
+        "/bin/micromamba install --yes --name base --file /tmp/cut-tag-environment.yml" in definition,
+        "Container definition installs the pinned package specification",
+    )
+    for executable in (
+        "fastqc", "trimmomatic", "bowtie2", "samtools", "picard", "bamCoverage",
+        "bedtools", "macs2", "SEACR_1.3.sh", "idr", "Rscript", "python",
+    ):
+        check(executable in definition, f"Container build test covers executable {executable}")
+    for package_name, package_version in (
+        ("R.utils", "2.12.3"),
+        ("dplyr", "1.1.3"),
+        ("rtracklayer", "1.62.0"),
+        ("chromVAR", "1.24.0"),
+    ):
+        check(
+            f'packageVersion("{package_name}")) == "{package_version}"' in definition,
+            f"Container build test checks {package_name} {package_version}",
+        )
+
+    container_config = CONTAINER_CONFIG.read_text(encoding="utf-8")
+    check(
+        'container_image = "${projectDir}/containers/images/cut-tag-pipeline-0.3.1dev.sif"'
+        in container_config,
+        "Container image parameter resolves to a versioned project-local absolute path",
+    )
+    expected_processes = (
+        "RUN_CONTROL",
+        "RUN_SAMPLE_WITH_CONTROL",
+        "RUN_POOLED_MACS2",
+        "RUN_IDR",
+        "RUN_POST_PROCESSING",
+    )
+    configured_processes = re.findall(r"(?m)^    withName: ([A-Z0-9_]+) \{$", container_config)
+    check(
+        configured_processes == list(expected_processes),
+        "Container configuration maps the five Stage 3 processes in dataflow order",
+    )
+    check(
+        container_config.count("container = params.container_image") == len(expected_processes),
+        "Every Stage 3 process uses the configurable runtime image",
+    )
+
+    nextflow_config = NEXTFLOW_CONFIG.read_text(encoding="utf-8")
+    check(
+        "includeConfig 'conf/containers.config'" in nextflow_config,
+        "nextflow.config includes the process container mapping",
+    )
+    for host_profile in ("standard", "test_stub", "test_actual"):
+        body = profile_body(nextflow_config, host_profile)
+        for engine in ("docker", "singularity", "apptainer"):
+            check(
+                re.search(rf"(?m)^\s*{engine}\.enabled\s*=\s*false\s*$", body) is not None,
+                f"{host_profile} preserves host execution by disabling {engine}",
+            )
+
+    singularity_profile = profile_body(nextflow_config, "singularity")
+    check("singularity.enabled         = true" in singularity_profile,
+          "Singularity profile enables SingularityCE")
+    check("singularity.autoMounts      = true" in singularity_profile,
+          "Singularity profile enables host-path automounts")
+    check("docker.enabled              = false" in singularity_profile
+          and "apptainer.enabled           = false" in singularity_profile,
+          "Singularity profile disables competing container engines")
+
+    apptainer_profile = profile_body(nextflow_config, "apptainer")
+    check("apptainer.enabled           = true" in apptainer_profile,
+          "Apptainer profile enables Apptainer")
+    check("apptainer.autoMounts        = true" in apptainer_profile,
+          "Apptainer profile enables host-path automounts")
+    check("docker.enabled              = false" in apptainer_profile
+          and "singularity.enabled         = false" in apptainer_profile,
+          "Apptainer profile disables competing container engines")
+
+    gitignore = (REPO / ".gitignore").read_text(encoding="utf-8")
+    check("containers/images/" in gitignore and "*.sif" in gitignore,
+          "Locally built SIF images are excluded from Git")
+
+    documentation = CONTAINER_DOCUMENTATION.read_text(encoding="utf-8")
+    check("run_rose2=true" in documentation and "custom image" in documentation,
+          "Container documentation records the optional ROSE2 image boundary")
+    check("**unverified**" in documentation.lower() and "not passed" in documentation.lower(),
+          "Container documentation marks unexecuted build and runtime checks as unverified")
 
 
 def validate_run_nf() -> None:
@@ -958,6 +1139,7 @@ def main() -> int:
         validate_yaml_examples()
         validate_expected_output_manifests()
         validate_pipeline_config()
+        validate_containers()
         validate_run_nf()
         validate_nf_tests()
         validate_scripts()

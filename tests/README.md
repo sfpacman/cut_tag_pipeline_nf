@@ -38,7 +38,10 @@ paths, named wrapper interfaces, and the fragment-length helper. P1 coverage
 checks 64-bit integer parsing, strict CSV/YAML field and alias handling,
 stage-safe sample-directory basenames, rendered file topology, and an
 executable alignment fixture that requires explicit BAM output while using
-paths with spaces.
+paths with spaces. Container coverage checks the immutable base-image digest,
+exact direct package pins, definition sections, all five process selectors,
+Singularity/Apptainer profiles, host-only fixture defaults, and explicit
+unverified-build documentation. It does not build a SIF image.
 
 ```bash
 python3 tests/generate_expected_output_manifests.py
